@@ -180,6 +180,30 @@ tables for the calculated configuration:
   potential and field of the other charges at its centre, the force on it, the view angles and the
   interaction energy of the system.
 
+### Motion (physics core; not in the application yet)
+
+The core can move charges forward in time under their mutual electric forces (`ef/motion.hpp`). This is
+classical mechanics and nothing else: no radiation, no magnetic force and no speed limit.
+
+- Every charge has a **mass** (in electron masses, default 1) and a **velocity** in space (default 0).
+- Moving charges are never points. They are uniformly charged balls and pass through each other with the
+  overlap force, which is finite everywhere. A configuration without a ball radius is moved with the
+  minimal radius 1. Rigid shapes and the equipotential-surface model do not move yet.
+- Any of the 11 Runge-Kutta methods does the stepping. The adaptive ones shorten the step when charges
+  come close. Their tolerance is measured against the smallest distance between two charges and against
+  their typical speed, so it means the same in any units.
+- An adaptive run stops and says so (`MotionStop::Unresolved`) if no step is small enough for the
+  tolerance. Only an extremely small ball radius can cause that.
+
+A configuration can say how long one world unit is (`ef/units.hpp`): bare as before, femtometres or
+picometres. Charge is counted in elementary charges and mass in electron masses, so the units of energy,
+time, speed and force follow. Two elementary charges 100 pm apart have an energy of 14.4 eV.
+
+`tests/test_motion.cpp` and `tests/test_units.cpp` check this. Two opposite charges circle each other
+for 1,000 turns, come back to within 0.0001 of the start point after every turn and keep their energy to
+2 parts in 100 million; three balls passing through each other keep energy, momentum and angular
+momentum.
+
 ## Building
 
 You need [Zig 0.17](https://ziglang.org/download/) - no other toolchain, no Visual Studio. SDL3 and Dear
@@ -296,7 +320,7 @@ Everything lives in the per-user config directory (`SDL_GetPrefPath("ElectricFie
 ## Project layout
 
 - `src/core/ef/` - the physics and scene core (std-only): field/potential, Runge-Kutta integrators,
-  seeds and tracers, compute sessions, scene building, SVG backend.
+  seeds and tracers, compute sessions, scene building, SVG backend, forces, units and motion.
 - `src/app/` - GUI-free application logic: the tab model over compute sessions, pure UI decisions, the
   options/configuration/session models, the editor rules.
 - `src/render/` - Dear ImGui painter and the offscreen PNG export shared by the GUI and `ef-cli`.

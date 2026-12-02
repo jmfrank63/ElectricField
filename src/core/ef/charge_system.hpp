@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "ef/params.hpp"
+#include "ef/units.hpp"
 #include "ef/vec2.hpp"
 #include "ef/vec3.hpp"
 
@@ -31,6 +32,10 @@ struct Charge {
   // Balls of one shape share a group number (ef/shapes.hpp) and move as one rigid unit; 0 = on its own.
   // Inside a group a ball may hold charge 0: the body's total charge is what counts.
   unsigned group = 0;
+  // Motion (ef/motion.hpp): mass in electron masses and velocity in space, in core units (ef/units.hpp).
+  // Field lines, potentials and forces never read them.
+  double mass = 1.;
+  Vec3 velocity{};
 
   Vec3 position3() const { return Vec3(position.X, position.Y, z); }
   // `radius` > 0 makes the charge a uniformly charged ball of that radius (world units): exact Coulomb
@@ -162,6 +167,8 @@ class ChargeSystem {
   bool conductor() const { return model == ChargeModel::Conductor && radius > 0; }
   // Ball radius of every charge in world units; 0 = point charges (presets, legacy files, parity).
   double radius = 0;
+  // What one world unit is (ef/units.hpp). Bare for presets and legacy files: no physical size.
+  Units units;
   // The view onto the system (orthographic, turned about the origin). Not physics.
   Camera camera;
 

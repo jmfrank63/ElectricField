@@ -66,6 +66,8 @@ const test_sources = [_][]const u8{
     "test_flux.cpp",
     "test_conductor.cpp",
     "test_shapes.cpp",
+    "test_units.cpp",
+    "test_motion.cpp",
 };
 
 const mcp_sources = [_][]const u8{

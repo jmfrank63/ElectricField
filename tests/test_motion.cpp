@@ -838,22 +838,23 @@ TEST_CASE("motion: the 1e-7 separating contact turns and returns through a resol
   CHECK(worstEnergy < 1e-12);
 }
 
-TEST_CASE("motion: a contact certifiably after the step is free motion, not a masked bounce") {
-  // The step ends before contact (2.002 at 1e12, 3 at 1e14). The entry fraction is certifiably beyond the
-  // step end, so the mask must not authorize an impulse; the next step resolves the contact properly.
+TEST_CASE("motion: an entry demonstrably after the step is free motion, never a masked bounce") {
+  // Reviewer's asymmetric reproductions: contact at t=8, the step ends just before it (entry fraction
+  // 1.000015 / 1.00196). The endpoint gap is a few coordinate ulps, but the entry is demonstrably after
+  // the step end: no impulse. The next step locates the contact and bounces.
   struct Case {
     double base;
     double stepLength;
     double separation;
   };
-  const Case cases[] = {{1e12, 3.999, 2.002}, {1e14, 3.5, 3.0}};
+  const Case cases[] = {{1e12, 7.9998779296875, 2.0001220703125}, {1e14, 7.984375, 2.015625}};
   for (const Case& c : cases) {
     CAPTURE(c.base);
     CAPTURE(c.stepLength);
     ChargeSystem s;
     s.radius = 1;
     s.charges.push_back(body(0, Vec3(c.base - 5, 0, 0), Vec3(1, 0, 0)));
-    s.charges.push_back(body(0, Vec3(c.base + 5, 0, 0), Vec3(-1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(c.base + 5, 0, 0), Vec3()));
     MotionSettings set;
     set.step = c.stepLength;
     set.maxStep = c.stepLength;
@@ -863,12 +864,12 @@ TEST_CASE("motion: a contact certifiably after the step is free motion, not a ma
                             << ", velocities " << m.system().charges[0].velocity.X << ", "
                             << m.system().charges[1].velocity.X);
     CHECK(m.system().charges[0].velocity.X == 1.);
-    CHECK(m.system().charges[1].velocity.X == -1.);
-    CHECK(distance(m.system(), 0, 1) == doctest::Approx(c.separation).epsilon(1e-4));
+    CHECK(m.system().charges[1].velocity.X == 0.);
+    CHECK(distance(m.system(), 0, 1) == doctest::Approx(c.separation).epsilon(1e-9));
     bool bounced = false;
     for (int k = 0; k < 100 && !bounced; ++k) {
       REQUIRE(m.step());
-      bounced = m.system().charges[0].velocity.X < 0.;
+      bounced = m.system().charges[1].velocity.X > 0.5;  // the moving ball passes its velocity on
     }
     MESSAGE("  then contacted at t " << m.time() << ", bounced " << bounced);
     CHECK(bounced);

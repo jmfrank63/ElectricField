@@ -988,6 +988,108 @@ TEST_CASE("motion: the gate outcome is coordinate independent") {
   CHECK(v0x[0] == doctest::Approx(v0x[1]).epsilon(1e-6));
 }
 
+TEST_CASE("motion: independent pairs bounce at their own contact times, not early") {
+  // Two independent pairs: (A,B) touches at t=8, (C,D) at t=6. A shortened step for the earlier pair
+  // must not authorize an impulse for the later one, whatever the coordinate scale or charge order.
+  const double B = 1e14, T = 1e12;
+  struct Run {
+    double tBounce1, tBounce2, bLate, dEarly;
+  };
+  const auto run = [&](bool reorder) {
+    ChargeSystem s;
+    s.radius = 1;
+    const auto a = body(0, Vec3(B - 5, 0, 0), Vec3(1, 0, 0));
+    const auto b = body(0, Vec3(B + 5, 0, 0), Vec3());
+    const auto c = body(0, Vec3(B - 4, T, 0), Vec3(1, 0, 0));
+    const auto d = body(0, Vec3(B + 4, T, 0), Vec3());
+    if (!reorder) {
+      s.charges = {a, b, c, d};
+    } else {
+      s.charges = {c, d, a, b};
+    }
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 2.;
+    set.maxStep = 2.;
+    Motion m(s, set);
+    const std::size_t ib = reorder ? 3 : 1, id = reorder ? 1 : 3;
+    double t1 = -1, t2 = -1, bLate = 0, dEarly = 0;
+    for (int k = 0; k < 40; ++k) {
+      REQUIRE(m.step());
+      if (t1 < 0 && m.system().charges[id].velocity.X > 0.) t1 = m.time();
+      if (t2 < 0 && m.system().charges[ib].velocity.X > 0.) t2 = m.time();
+      if (t1 < 0) dEarly = std::max(dEarly, std::abs(m.system().charges[id].velocity.X));
+      if (t2 < 0) bLate = std::max(bLate, std::abs(m.system().charges[ib].velocity.X));
+    }
+    return Run{t1, t2, bLate, dEarly};
+  };
+  for (const bool reorder : {false, true}) {
+    CAPTURE(reorder);
+    const Run r = run(reorder);
+    MESSAGE("independent pairs reorder " << reorder << ": early held " << r.dEarly << ", late held " << r.bLate
+                                         << ", C/D bounce t " << r.tBounce1 << ", A/B bounce t " << r.tBounce2);
+    CHECK(r.dEarly == 0.);  // D does not move before its own pair touches
+    CHECK(r.bLate == 0.);   // B does not move before its own pair touches
+    CHECK(r.tBounce1 == doctest::Approx(6.).epsilon(1e-6));
+    CHECK(r.tBounce2 == doctest::Approx(8.).epsilon(1e-6));
+  }
+}
+
+TEST_CASE("motion: a short chord whose entry is far beyond the end is free motion") {
+  // At base 1e14 the chord is short. The entry lies far beyond the step end: no impulse now, and the
+  // contact is resolved on a later step when its own fraction comes due.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(1e14 - 1, 0, 0), Vec3(0.001, 0, 0)));
+  s.charges.push_back(body(0, Vec3(1e14 + 1.046875, 0, 0), Vec3(-0.001, 0, 0)));
+  MotionSettings set;
+  set.method = Method::RK4;
+  set.step = 0.5;
+  set.maxStep = 0.5;
+  Motion m(s, set);
+  REQUIRE(m.step());
+  MESSAGE("short chord: t " << m.time() << ", separation " << distance(m.system(), 0, 1) << ", velocities "
+                            << m.system().charges[0].velocity.X << ", " << m.system().charges[1].velocity.X);
+  CHECK(m.system().charges[0].velocity.X == 0.001);
+  CHECK(m.system().charges[1].velocity.X == -0.001);
+  CHECK(distance(m.system(), 0, 1) > 2.);
+  bool bounced = false;
+  for (int k = 0; k < 100000 && !bounced; ++k) {
+    REQUIRE(m.step());
+    bounced = m.system().charges[0].velocity.X < 0.;
+    CHECK(m.steps() < 100000);
+  }
+  MESSAGE("  then contact at t " << m.time() << ", separation " << distance(m.system(), 0, 1));
+  CHECK(bounced);
+}
+
+TEST_CASE("motion: a Newton's cradle transmits the collision without absorbing it") {
+  // Ball 0 (neutral) hits ball 1, which is resting against ball 2 (attracting). The collision must pass
+  // through the resting pair as motion, not be absorbed as a resting contact.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-2.001, 0, 0), Vec3(1, 0, 0)));
+  s.charges.push_back(body(+1, Vec3(0, 0, 0), Vec3()));
+  s.charges.push_back(body(-1, Vec3(2, 0, 0), Vec3()));
+  MotionSettings set;
+  set.method = Method::RK4;
+  set.step = 0.02;  // resolve the close-pair attraction, so any energy change is the collision, not h^4
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const double energy0 = totals(m.system()).energy();
+  double worst = 0;
+  for (int k = 0; k < 60; ++k) {
+    REQUIRE(m.step());
+    worst = std::max(worst, std::abs(totals(m.system()).energy() - energy0));
+  }
+  MESSAGE("Newton's cradle: t " << m.time() << ", velocities " << m.system().charges[0].velocity.X << ", "
+                                << m.system().charges[1].velocity.X << ", " << m.system().charges[2].velocity.X
+                                << ", energy change " << (totals(m.system()).energy() - energy0) << ", worst " << worst);
+  CHECK(worst < 1e-6);                            // no -0.25 resting absorption
+  CHECK(m.system().charges[2].velocity.X > 0.);   // the collision reached the far ball
+  CHECK(std::abs(m.system().charges[0].velocity.X) < 1e-3);  // the first ball gave up its motion
+}
+
 TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the origin") {
   // The internal origin follows the centre of mass, so a pair at 1e15 is ordinary geometry: the contact
   // is representable and the bounce keeps the energy exactly, like the same pair at the origin.

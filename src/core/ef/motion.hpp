@@ -181,6 +181,9 @@ class Motion {
   double lastStep() const { return m_last; }          // the size of the step taken last
   std::size_t steps() const { return m_steps; }       // steps taken
   std::size_t rejected() const { return m_rejected; } // adaptive: trial steps that were too inaccurate and repeated smaller
+  // Times the internal integration frame was moved to the centre of mass (Bounce only). Rare: once at
+  // construction for far coordinates and then only when the system drifts far in the internal frame.
+  std::size_t rebases() const { return m_rebases; }
   // Adaptive methods: true once no step was small enough for the tolerance (see MotionStop::Unresolved).
   // The run does not move on from there. A fixed-step method cannot notice this; watch its energy instead.
   bool unresolved() const { return m_unresolved; }
@@ -216,8 +219,11 @@ class Motion {
   // of positions, so moving the origin is exact physics: velocities, separations and the energy are
   // unchanged. It keeps the integrated coordinates small next to the ball radius, so a contact located at
   // 1e14 is as well conditioned as one at the origin. The caller never sees the offset: system() adds it
-  // back and totals() works on those positions. The internal origin moves only when the coordinates grow
-  // far (kRebaseRatio times) beyond the system's own extent.
+  // back and totals() works on those positions. The internal origin moves only when the INTERNAL
+  // coordinates grow far (kRebaseRatio times) beyond the system's own extent: after a rebase they sit
+  // near the centre of mass, so the trigger cannot fire again until the system genuinely drifts that far
+  // in the internal frame. Triggering on the reconstructed absolute position instead would re-fire every
+  // step (small internal + large offset) and round the offset away.
   static constexpr double kRebaseRatio = 1e6;
 
   // Largest distance between two centres; the ball radius when there is only one charge.
@@ -243,6 +249,8 @@ class Motion {
 
   // Move the internal origin to the centre of mass. Relative positions are recomputed from relative
   // quantities only (x - centre), so the shift is itself well conditioned; the offset absorbs the centre.
+  // The offset is one vector applied identically to every charge and every axis, so it cannot distort a
+  // separation: differences only ever see rounding of the shared shift, never a per-axis rescale.
   void rebase() {
     const Vec3 centre = relativeCentre();
     for (Charge& ch : m_sys.charges) {
@@ -251,22 +259,26 @@ class Motion {
       ch.z = x.Z;
     }
     m_offset += centre;
+    ++m_rebases;
     m_work = m_sys;
     syncView();
   }
 
+  // Trigger on the internal coordinates only. After a rebase these are near the centre of mass (small),
+  // so this is a rare event, not a per-step one; it fires again only when the system has drifted
+  // kRebaseRatio extents in the internal frame.
   void maybeRebase() {
     if (m_sys.charges.empty()) return;
     const double scale = std::max(extent(), std::numeric_limits<double>::min());
     for (const Charge& ch : m_sys.charges) {
-      if ((ch.position3() + m_offset).Length() > kRebaseRatio * scale) {
+      if (ch.position3().Length() > kRebaseRatio * scale) {
         rebase();
         return;
       }
     }
   }
 
-  // Refresh the caller's view: internal positions plus the offset.
+  // Refresh the caller's view: internal positions plus the (single, uniform) offset.
   void syncView() {
     m_view = m_sys;
     if (m_offset.X == 0. && m_offset.Y == 0. && m_offset.Z == 0.) return;  // bit for bit when not rebased
@@ -998,6 +1010,7 @@ class Motion {
   double m_last = 0;
   std::size_t m_steps = 0;
   std::size_t m_rejected = 0;
+  std::size_t m_rebases = 0;
   bool m_unresolved = false;
 };
 

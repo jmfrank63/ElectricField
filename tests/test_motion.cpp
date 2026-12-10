@@ -1124,25 +1124,74 @@ TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the or
   CHECK(energyError[1] <= energyError[0] + 1e-12);
 }
 
-TEST_CASE("motion: the internal origin is rebased mid-run without moving the caller's frame") {
-  // Two neutral charges moving together at 1e7: the system extent stays 4 while its coordinates grow
-  // past the rebase threshold (1e6 x extent). The reported frame and the separation must stay exact.
-  ChargeSystem s;
-  s.radius = 1;
-  s.charges.push_back(body(0, Vec3(-2, 0, 0), Vec3(1e7, 0, 0)));
-  s.charges.push_back(body(0, Vec3(2, 0, 0), Vec3(1e7, 0, 0)));
-  MotionSettings set;
-  set.method = Method::RK4;
-  set.step = 1.;
-  set.maxStep = 1.;
-  Motion m(s, set);
-  for (int k = 0; k < 6; ++k) {
+TEST_CASE("motion: rebasing triggers on internal coordinates, rarely, without distorting geometry") {
+  // (a) A system already far from the origin rebases once at construction. The reconstructed-absolute
+  //     trigger used to re-fire every step (small internal + large offset), rounding the offset away;
+  //     the internal trigger must not fire again while the state stays put.
+  {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(1e14 - 2, 0, 0), Vec3()));
+    s.charges.push_back(body(0, Vec3(1e14 + 2, 0, 0), Vec3()));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 0.5;
+    set.maxStep = 0.5;
+    Motion m(s, set);
+    const std::size_t atStart = m.rebases();
+    const double energy0 = totals(m.system()).energy();
+    for (int k = 0; k < 200; ++k) {
+      REQUIRE(m.step());
+      CHECK(m.rebases() == atStart);  // never a per-step re-fire
+    }
+    MESSAGE("far at rest: rebases " << m.rebases() << ", separation " << distance(m.system(), 0, 1)
+                                    << ", energy change " << (totals(m.system()).energy() - energy0));
+    CHECK(atStart == 1);
+    CHECK(distance(m.system(), 0, 1) == doctest::Approx(4.).epsilon(1e-12));
+    CHECK(std::abs(totals(m.system()).energy() - energy0) < 1e-9);
+  }
+  // (b) A pair drifting at 1e7 crosses the internal threshold exactly once over the run (total drift
+  //     5e6 against threshold 4e6), then stays under it. Reported positions/separations/energy stay as
+  //     exact as the caller's 1e7 frame allows across that rebase.
+  {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(-2, 0, 0), Vec3(1e7, 0, 0)));
+    s.charges.push_back(body(0, Vec3(2, 0, 0), Vec3(1e7, 0, 0)));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 0.001;
+    set.maxStep = 0.001;
+    Motion m(s, set);
+    const double energy0 = totals(m.system()).energy();
+    for (int k = 0; k < 500; ++k) {
+      REQUIRE(m.step());
+      CHECK(std::abs(distance(m.system(), 0, 1) - 4.) < 1e-6);
+      CHECK(totals(m.system()).energy() == energy0);  // neutral pair: exact kinetic energy
+    }
+    MESSAGE("drifting 1e7: rebases " << m.rebases() << ", t " << m.time() << ", x0 "
+                                     << m.system().charges[0].position.X << " expected " << 1e7 * m.time() - 2.);
+    CHECK(m.rebases() == 1);
+    CHECK(m.system().charges[0].position.X == doctest::Approx(1e7 * m.time() - 2.).epsilon(1e-12));
+  }
+  // (c) One uniform offset vector for all axes: an x-offset of 1e14 and a y-offset of 0 must not
+  //     disturb the small y separation (a per-axis or cross-axis offset would).
+  {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(1e14, 1e-3, 0), Vec3()));
+    s.charges.push_back(body(0, Vec3(1e14 + 2, -1e-3, 0), Vec3()));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 0.5;
+    set.maxStep = 0.5;
+    Motion m(s, set);
     REQUIRE(m.step());
-    const double separation = distance(m.system(), 0, 1);
-    const double x0 = m.system().charges[0].position.X;
-    MESSAGE("rebase mid-run t " << m.time() << ": x0 " << x0 << ", separation " << separation);
-    CHECK(separation == doctest::Approx(4.).epsilon(1e-12));
-    CHECK(x0 == doctest::Approx(1e7 * m.time() - 2.).epsilon(1e-12));
+    const Vec3 d = m.system().charges[0].position3() - m.system().charges[1].position3();
+    MESSAGE("mixed-axis offset: rebases " << m.rebases() << ", dx " << d.X << ", dy " << d.Y
+                                          << ", separation " << d.Length());
+    CHECK(d.X == doctest::Approx(-2.).epsilon(1e-12));
+    CHECK(d.Y == doctest::Approx(2e-3).epsilon(1e-9));
   }
 }
 

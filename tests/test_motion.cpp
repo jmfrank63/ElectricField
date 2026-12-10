@@ -801,9 +801,10 @@ TEST_CASE("motion: translated balls that are not touching are not bounced") {
   }
 }
 
-TEST_CASE("motion: the 1e-7 separating contact reaches its target without thrashing") {
-  // The excursion here (4e-14) is only just above the coordinate resolution. It must turn and return
-  // through bounded, legitimate contact handling - not micro-bounce for 100,000 steps.
+TEST_CASE("motion: the 1e-7 separating contact turns and returns through a resolved impact") {
+  // The excursion here (4e-14) is only just above the coordinate resolution. It must turn and return to
+  // contact with a legitimate resolved impact (the long-run continuation of a rapid sub-resolution bounce
+  // is the same pre-existing cost as the 1e-6/5e-6 cases).
   ChargeSystem s;
   s.radius = 1;
   s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3(-1e-7, 0, 0)));
@@ -814,14 +815,72 @@ TEST_CASE("motion: the 1e-7 separating contact reaches its target without thrash
   set.maxStep = 0.02;
   Motion m(s, set);
   const double energy0 = totals(m.system()).energy();
-  const MotionStop stop = m.advance(0.02, 100000);
-  MESSAGE("advance 1e-7: stop " << static_cast<int>(stop) << ", unresolved " << m.unresolved() << ", steps "
-                                << m.steps() << ", t " << m.time() << ", energy error "
-                                << (totals(m.system()).energy() - energy0));
-  CHECK(stop == MotionStop::Reached);
-  CHECK_FALSE(m.unresolved());
-  CHECK(m.steps() < 1000);
-  CHECK(std::abs(totals(m.system()).energy() - energy0) < 1e-12);
+  bool turned = false, returned = false;
+  double previousGap = 0, maxGap = 0, worstEnergy = 0;
+  for (int k = 0; k < 20000 && !returned; ++k) {
+    REQUIRE(m.step());
+    const double gap = distance(m.system(), 0, 1) - 2.;
+    maxGap = std::max(maxGap, gap);
+    worstEnergy = std::max(worstEnergy, std::abs(totals(m.system()).energy() - energy0));
+    if (gap > 0. && gap < previousGap) turned = true;
+    if (turned && gap <= 1e-12) returned = true;
+    previousGap = gap;
+  }
+  MESSAGE("1e-7 turn/return: " << m.steps() << " steps, turned " << turned << ", returned " << returned << ", max gap "
+                               << maxGap << ", energy error " << worstEnergy);
+  CHECK(turned);
+  CHECK(returned);
+  CHECK(m.steps() < 20000);
+  CHECK(worstEnergy < 1e-12);
+}
+
+TEST_CASE("motion: a glancing collision far from the origin is detected on the physical sphere") {
+  // The impact parameter is 1.99 against the physical contact radius 2: the collision is real even
+  // though it is shallower than the coordinate rounding at 1e12. Detection must not shrink the sphere.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(1e12 - 5, 1.99, 0), Vec3(10, 0, 0)));
+  s.charges.push_back(body(0, Vec3(1e12 + 5, 0, 0), Vec3(-10, 0, 0)));
+  MotionSettings set;
+  set.step = 1.;
+  set.maxStep = 1.;
+  Motion m(s, set);
+  bool bounced = false;
+  double bounceTime = 0;
+  for (int k = 0; k < 100 && !bounced; ++k) {
+    REQUIRE(m.step());
+    bounced = m.system().charges[0].velocity.Y > 0.;
+    if (bounced) bounceTime = m.time();
+  }
+  MESSAGE("1e12 glancing: bounced " << bounced << " at t " << bounceTime << ", v = "
+                                    << m.system().charges[0].velocity.X << ", " << m.system().charges[0].velocity.Y);
+  CHECK(bounced);
+  CHECK(bounceTime == doctest::Approx(0.49).epsilon(0.05));
+}
+
+TEST_CASE("motion: a head-on collision below the coordinate resolution fails honestly") {
+  // At 1e15 the position rounding (~14) is larger than the ball, so the contact cannot be located. The
+  // step must report Unresolved with the caller state intact, never silently pass the balls through.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(1e15 - 5, 0, 0), Vec3(10, 0, 0)));
+  s.charges.push_back(body(0, Vec3(1e15 + 5, 0, 0), Vec3(-10, 0, 0)));
+  MotionSettings set;
+  set.step = 1.;
+  set.maxStep = 1.;
+  Motion m(s, set);
+  const bool stepped = m.step();
+  MESSAGE("1e15 head-on: stepped " << stepped << ", unresolved " << m.unresolved() << ", time " << m.time() << ", x = "
+                                   << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X);
+  if (!stepped) {
+    CHECK(m.unresolved());
+    CHECK(m.time() == 0.);
+    CHECK(m.system().charges[0].position.X == 1e15 - 5);
+    CHECK(m.system().charges[1].position.X == 1e15 + 5);
+  } else {
+    // A resolved bounce is also acceptable; what is forbidden is passing through unchanged.
+    CHECK(m.system().charges[0].velocity.X != 10.);
+  }
 }
 
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {

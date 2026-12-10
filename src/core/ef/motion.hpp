@@ -164,11 +164,17 @@ class Motion {
       if (!(c.mass > 0) || !std::isfinite(c.mass)) throw std::invalid_argument("motion: every mass must be positive");
       m_invMass.push_back(1. / c.mass);
     }
+    // Integrate in a centre-of-mass-centred frame (see maybeRebase): the internal positions are the
+    // caller's minus m_offset. For ordinary coordinates the offset is 0 and nothing changes.
+    maybeRebase();
     m_work = m_sys;
+    syncView();
     m_h = m_set.maxStep > 0 ? std::min(m_set.step, m_set.maxStep) : m_set.step;
   }
 
-  const ChargeSystem& system() const { return m_sys; }
+  // The system in the caller's original frame: the internal offset is added back on read. Between steps
+  // this is a faithful view of the state; the integrated positions themselves may live near the origin.
+  const ChargeSystem& system() const { return m_view; }
   const MotionSettings& settings() const { return m_set; }
   double time() const { return m_time; }
   double lastStep() const { return m_last; }          // the size of the step taken last
@@ -204,6 +210,71 @@ class Motion {
 
  private:
   static constexpr std::size_t kPerCharge = 6;
+
+  // The internal origin follows the system (EMF-11). Every force and potential depends only on differences
+  // of positions, so moving the origin is exact physics: velocities, separations and the energy are
+  // unchanged. It keeps the integrated coordinates small next to the ball radius, so a contact located at
+  // 1e14 is as well conditioned as one at the origin. The caller never sees the offset: system() adds it
+  // back and totals() works on those positions. The internal origin moves only when the coordinates grow
+  // far (kRebaseRatio times) beyond the system's own extent.
+  static constexpr double kRebaseRatio = 1e6;
+
+  // Largest distance between two centres; the ball radius when there is only one charge.
+  double extent() const {
+    double e = m_sys.radius;
+    const std::size_t n = m_sys.charges.size();
+    for (std::size_t i = 0; i < n; ++i)
+      for (std::size_t j = i + 1; j < n; ++j)
+        e = std::max(e, (m_sys.charges[i].position3() - m_sys.charges[j].position3()).Length());
+    return e;
+  }
+
+  // Mass-weighted centre of the internal (= offset-relative) positions.
+  Vec3 relativeCentre() const {
+    Vec3 c;
+    double mass = 0;
+    for (const Charge& ch : m_sys.charges) {
+      c += ch.position3() * ch.mass;
+      mass += ch.mass;
+    }
+    return mass > 0 ? c / mass : c;
+  }
+
+  // Move the internal origin to the centre of mass. Relative positions are recomputed from relative
+  // quantities only (x - centre), so the shift is itself well conditioned; the offset absorbs the centre.
+  void rebase() {
+    const Vec3 centre = relativeCentre();
+    for (Charge& ch : m_sys.charges) {
+      const Vec3 x = ch.position3() - centre;
+      ch.position = Vec2(x.X, x.Y);
+      ch.z = x.Z;
+    }
+    m_offset += centre;
+    m_work = m_sys;
+    syncView();
+  }
+
+  void maybeRebase() {
+    if (m_sys.charges.empty()) return;
+    const double scale = std::max(extent(), std::numeric_limits<double>::min());
+    for (const Charge& ch : m_sys.charges) {
+      if ((ch.position3() + m_offset).Length() > kRebaseRatio * scale) {
+        rebase();
+        return;
+      }
+    }
+  }
+
+  // Refresh the caller's view: internal positions plus the offset.
+  void syncView() {
+    m_view = m_sys;
+    if (m_offset.X == 0. && m_offset.Y == 0. && m_offset.Z == 0.) return;  // bit for bit when not rebased
+    for (Charge& ch : m_view.charges) {
+      const Vec3 x = ch.position3() + m_offset;
+      ch.position = Vec2(x.X, x.Y);
+      ch.z = x.Z;
+    }
+  }
 
   MotionVec pack() const {
     MotionVec y = MotionVec::zeros(kPerCharge * m_sys.charges.size());
@@ -747,6 +818,7 @@ class Motion {
 
   bool stepUpTo(double limit) {
     const bool bounce = m_set.contact == ContactRule::Bounce;
+    maybeRebase();
     // A failed step must leave the caller's system exactly as it was, including any change an initial
     // contact resolution would make. Keep the caller's state for every failure path below.
     const MotionVec original = bounce ? pack() : MotionVec();
@@ -794,6 +866,7 @@ class Motion {
     }
     if (!bounce) {
       unpack(next);
+      syncView();
       m_time += taken;
       m_last = taken;
       ++m_steps;
@@ -868,14 +941,17 @@ class Motion {
       m_unresolved = true;
       return false;
     }
+    syncView();
     m_time += taken;
     m_last = taken;
     ++m_steps;
     return true;
   }
 
-  ChargeSystem m_sys;   // the state
+  ChargeSystem m_sys;   // the state, in the internal (offset-relative) frame
+  ChargeSystem m_view;  // the same state in the caller's original frame (positions + m_offset)
   ChargeSystem m_work;  // the copy the forces are evaluated on
+  Vec3 m_offset;        // original frame position of the internal origin
   std::vector<double> m_invMass;
   MotionSettings m_set;
   double m_time = 0;

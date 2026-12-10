@@ -988,6 +988,40 @@ TEST_CASE("motion: the gate outcome is coordinate independent") {
   CHECK(v0x[0] == doctest::Approx(v0x[1]).epsilon(1e-6));
 }
 
+TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the origin") {
+  // The internal origin follows the centre of mass, so a pair at 1e15 is ordinary geometry: the contact
+  // is representable and the bounce keeps the energy exactly, like the same pair at the origin.
+  const double bases[] = {0., 1e15};
+  double after[2] = {0, 0}, energyError[2] = {0, 0};
+  for (int k = 0; k < 2; ++k) {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(bases[k] - 5, 0, 0), Vec3(10, 0, 0)));
+    s.charges.push_back(body(0, Vec3(bases[k] + 5, 0, 0), Vec3(-10, 0, 0)));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 0.05;
+    set.maxStep = 0.05;
+    Motion m(s, set);
+    const double e0 = totals(m.system()).energy();
+    bool hit = false;
+    for (int i = 0; i < 20 && !hit; ++i) {
+      REQUIRE(m.step());
+      if (m.system().charges[0].velocity.X < 0.) {
+        hit = true;
+        after[k] = m.system().charges[0].velocity.X;
+        energyError[k] = std::abs(totals(m.system()).energy() - e0);
+      }
+    }
+    MESSAGE("rebased head-on base " << bases[k] << ": hit " << hit << ", v0 " << after[k] << ", energy error "
+                                    << energyError[k]);
+    REQUIRE(hit);
+  }
+  CHECK(after[0] == -10.);
+  CHECK(after[1] == doctest::Approx(after[0]).epsilon(1e-12));
+  CHECK(energyError[1] <= energyError[0] + 1e-12);
+}
+
 TEST_CASE("motion: a shortened step does not widen the endpoint tolerance for other pairs") {
   // Pair (a,b) contacts at t=1.015625; pair (c,d) at t=1 shortens the step. (a,b) must stay free.
   const double B = 1e14;

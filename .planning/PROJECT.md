@@ -95,5 +95,9 @@ This document evolves at phase transitions and milestone boundaries.
 3. Audit Out of Scope — reasons still valid?
 4. Update Context with current state
 
+## Task Source and Execution (since 2026-12-10)
+
+Work is planned in the tasktracker project **EMF** (the source of truth); GitHub issues mirror it one way. GSD here is the implementation machinery: tasks flow in through the project skill `.opencode/skills/full-send` (pull task → implement → review → PR → close the loop in tracker and issue). Model routing lives in `.planning/config.json`: implementation agents run DeepSeek-V4.1-Flash via OpenCode Go (`model_overrides.gsd-executor`, `gsd-code-fixer`), review runs GPT-6.1-Sol (`review.models.opencode`, `review.default_reviewers = ["opencode"]`). Do not start work that is neither a tracker task nor a phase of this ROADMAP without asking.
+
 ---
-*Last updated: 2026-10-10 after Phase 2*
+*Last updated: 2026-12-10 — task source and execution routing added*

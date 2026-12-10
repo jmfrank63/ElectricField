@@ -91,7 +91,20 @@
     "source_grounding_authority": "grep"
   },
   "resolve_model_ids": "omit",
-  "runtime": "copilot",
+  "runtime": "opencode",
   "mode": "yolo",
-  "granularity": "coarse"
+  "granularity": "coarse",
+  "model_overrides": {
+    "gsd-executor": "opencode-go/deepseek-v4.1-flash",
+    "gsd-code-fixer": "opencode-go/deepseek-v4.1-flash",
+    "gsd-code-reviewer": "openrouter/openai/gpt-6.1-sol"
+  },
+  "review": {
+    "default_reviewers": [
+      "opencode"
+    ],
+    "models": {
+      "opencode": "openrouter/openai/gpt-6.1-sol"
+    }
+  }
 }

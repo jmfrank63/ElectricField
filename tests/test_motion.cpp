@@ -1124,6 +1124,28 @@ TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the or
   CHECK(energyError[1] <= energyError[0] + 1e-12);
 }
 
+TEST_CASE("motion: the internal origin is rebased mid-run without moving the caller's frame") {
+  // Two neutral charges moving together at 1e7: the system extent stays 4 while its coordinates grow
+  // past the rebase threshold (1e6 x extent). The reported frame and the separation must stay exact.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-2, 0, 0), Vec3(1e7, 0, 0)));
+  s.charges.push_back(body(0, Vec3(2, 0, 0), Vec3(1e7, 0, 0)));
+  MotionSettings set;
+  set.method = Method::RK4;
+  set.step = 1.;
+  set.maxStep = 1.;
+  Motion m(s, set);
+  for (int k = 0; k < 6; ++k) {
+    REQUIRE(m.step());
+    const double separation = distance(m.system(), 0, 1);
+    const double x0 = m.system().charges[0].position.X;
+    MESSAGE("rebase mid-run t " << m.time() << ": x0 " << x0 << ", separation " << separation);
+    CHECK(separation == doctest::Approx(4.).epsilon(1e-12));
+    CHECK(x0 == doctest::Approx(1e7 * m.time() - 2.).epsilon(1e-12));
+  }
+}
+
 TEST_CASE("motion: a shortened step does not widen the endpoint tolerance for other pairs") {
   // Pair (a,b) contacts at t=1.015625; pair (c,d) at t=1 shortens the step. (a,b) must stay free.
   const double B = 1e14;

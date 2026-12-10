@@ -912,6 +912,82 @@ TEST_CASE("motion: shallow and translated glancing contacts bounce at the analyt
   }
 }
 
+TEST_CASE("motion: a near-end entry bounces at the accepted contact within the step") {
+  // The step ends within 1e-13/1e-12/1e-14 of the physical entry: the pair must bounce at the endpoint
+  // contact in this step, not silently pass through.
+  const double impact = 2. - 1e-10;
+  const double entry = (10. - std::sqrt(4. - impact * impact)) / 20.;
+  const double deltas[] = {1e-13, 1e-12, 1e-14};
+  for (const double delta : deltas) {
+    CAPTURE(delta);
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(-5, impact, 0), Vec3(10, 0, 0)));
+    s.charges.push_back(body(0, Vec3(5, 0, 0), Vec3(-10, 0, 0)));
+    MotionSettings set;
+    set.step = entry + delta;
+    set.maxStep = entry + delta;
+    Motion m(s, set);
+    const bool ok = m.step();
+    MESSAGE("near-end entry " << entry << " + " << delta << ": ok " << ok << ", t " << m.time() << ", vy "
+                              << m.system().charges[0].velocity.Y);
+    REQUIRE(ok);
+    CHECK(m.time() == doctest::Approx(entry).epsilon(1e-6));
+    CHECK(m.system().charges[0].velocity.Y > 0.);
+  }
+}
+
+TEST_CASE("motion: a shortened trial that ends before contact is free motion") {
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(+1, Vec3(1e12 - 1.0625, 0, 0), Vec3(0.5, 0, 0)));
+  s.charges.push_back(body(-1, Vec3(1e12 + 1.0625, 0, 0), Vec3(-0.5, 0, 0)));
+  MotionSettings set;
+  set.method = Method::RK4;
+  set.step = 0.5;
+  Motion m(s, set);
+  const double energy0 = totals(m.system()).energy();
+  REQUIRE(m.step());
+  MESSAGE("stale: t " << m.time() << ", separation " << distance(m.system(), 0, 1) << ", velocities "
+                      << m.system().charges[0].velocity.X << ", " << m.system().charges[1].velocity.X
+                      << ", energy error " << (totals(m.system()).energy() - energy0));
+  CHECK(m.system().charges[0].velocity.X > 0.);   // free motion, not reversed by a stale certificate
+  CHECK(m.system().charges[1].velocity.X < 0.);
+  CHECK(distance(m.system(), 0, 1) > 2.);
+  bool bounced = false;
+  double worst = 0;
+  for (int k = 0; k < 100 && !bounced; ++k) {
+    REQUIRE(m.step());
+    bounced = m.system().charges[0].velocity.X < 0.;
+    worst = std::max(worst, std::abs(totals(m.system()).energy() - energy0));
+  }
+  MESSAGE("  then contact at t " << m.time() << ", bounced " << bounced << ", energy error " << worst);
+  CHECK(bounced);
+  CHECK(worst < 1e-3);  // free-motion integration; no -0.003 projection excursion
+}
+
+TEST_CASE("motion: the gate outcome is coordinate independent") {
+  double sep[2] = {0, 0}, v0x[2] = {0, 0};
+  const double bases[] = {1e12, 1e14};
+  for (int k = 0; k < 2; ++k) {
+    const double base = bases[k];
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(base - 1.5, 0, 0), Vec3(0.1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(base + 1.5, 0, 0), Vec3(-0.1, 0, 0)));
+    MotionSettings set;
+    set.step = 5.;
+    set.maxStep = 5.;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    sep[k] = distance(m.system(), 0, 1);
+    v0x[k] = m.system().charges[0].velocity.X;
+    MESSAGE("gate base " << base << ": t " << m.time() << ", separation " << sep[k] << ", v0 " << v0x[k]);
+  }
+  CHECK(sep[0] == doctest::Approx(sep[1]).epsilon(1e-6));
+  CHECK(v0x[0] == doctest::Approx(v0x[1]).epsilon(1e-6));
+}
+
 TEST_CASE("motion: a glancing collision far from the origin is detected on the physical sphere") {
   // The impact parameter is 1.99 against the physical contact radius 2: the collision is real even
   // though it is shallower than the coordinate rounding at 1e12. Detection must not shrink the sphere.

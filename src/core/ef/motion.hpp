@@ -358,17 +358,17 @@ class Motion {
   //            located contact lands. Radius-proportional, never coordinate-scaled.
   //  s_eps   = kResolveEpsilon * radius (1e-12 R): residual overlap accepted by the resolver postcondition.
   //  s_geom  = kContactResolution * eps * |x| (64 coordinate ulps): representational resolution of the
-  //            absolute positions. Used ONLY for "can this be represented/located" (case 3), for the
-  //            landing depth when s_slack is below it (so a located contact is representably inside),
-  //            and for the resting excursion bound. It never authorizes an impulse or a projection.
+  //            absolute positions. Used ONLY for "can this be represented/located" (case 3, the near-end
+  //            depth check, the representational proximity of a located contact to 2R) and for the
+  //            resting excursion bound. It never sets the landing depth and never authorizes an impulse.
   //  s_end   = kContactEndMargin (~64 eps of a step fraction): rounding of the entry fraction at the
   //            step's end. A closest approach inside s_end of the end cannot certify "no contact".
   //
-  // Two invariants follow: (1) impulse authorization after a step is only a meaningful overlap
-  // (len < 2R - s_eps): a located contact lands inside contact, so it appears as an overlap. No
-  // endpoint-distance band, coordinate-scaled or otherwise, authorizes an impulse; an entry certifiably
-  // after the step end is free motion and the next step resolves it. (2) A pair whose gap is too large to
-  // rest is also not eligible for an impulse: positive gaps are free motion, never a bounce.
+  // Two invariants follow: (1) impulse authorization after a step is exactly two paths - a meaningful
+  // overlap (len < 2R - s_eps), or a certified located entry carried from the shrink loop, whose impulse
+  // is applied at the contact state. Endpoint distance alone authorizes nothing; an entry certifiably
+  // after the step end is free motion. (2) A pair whose gap is too large to rest is also not eligible for
+  // an impulse by proximity: positive gaps are free motion, never a bounce.
   static constexpr double kContactSlack = 1e-10;
   static constexpr double kResolveEpsilon = 1e-12;
   static constexpr double kContactEndMargin = 64. * std::numeric_limits<double>::epsilon();
@@ -449,6 +449,9 @@ class Motion {
     double fraction = 1.;
     bool inside = false;
     bool unrepresentable = false;
+    // Pairs that entered from outside the touching band while approaching; carried to the accepted
+    // contact state so the impulse is applied there even without a representable overlap.
+    std::vector<std::size_t> pairs;
   };
 
   // Walk the decision table above for one trial step. Returns the earliest certified contact, or the
@@ -464,6 +467,10 @@ class Motion {
       for (std::size_t j = i + 1; j < n; ++j) {
         const Vec3 r0 = positionOf(from, i) - positionOf(from, j);
         const Vec3 r1 = positionOf(to, i) - positionOf(to, j);
+        const double len0 = r0.Length();
+        const Vec3 n0 = len0 > 0 ? r0 / len0 : Vec3(1, 0, 0);
+        const double vn0 = (velocityOf(from, i) - velocityOf(from, j)) * n0;
+        const bool entering = len0 > contact + contactSlack() && vn0 < 0.;
         // 4. Resting / sub-resolution contact: already touching, and the whole excursion the force
         //    allows around contact on this step is below s_geom. Hold it (the resolver projects and
         //    applies no impulse) rather than shrink for the force-driven penetration. If the chord
@@ -485,18 +492,17 @@ class Motion {
         const double first = (-std::sqrt(contact2 - perp2) - t) / length;
         if (first < 0.) continue;                 // the crossing lies behind the start (receding)
         const double resolution = contactResolution(from, to, i, j);
-        // The landing depth is at least the position resolution, so a located contact is representably
-        // inside. Detection above used the physical sphere, so this never shrinks the detected set.
-        const double landing = std::max(contactSlack(), resolution);
-        const double reach = contact - landing;
+        // The landing depth is s_slack only. A located impulse is applied at the contact state, so no
+        // representable overlap is needed; s_geom does not appear in the landing.
+        const double landing = contactSlack();
         if (first >= 1. - kContactEndMargin) {
           // The entry time is at/after the step's end as far as a double can tell. "No contact" may be
           // certified only when the closest approach is strictly, representably beyond the end.
           const double closest = -t / length;
           const bool ambiguous = closest < 1. + kContactEndMargin;
-          // An endpoint deeper than the landing depth by another coordinate resolution means the entry
-          // did happen inside the step but cannot be placed.
-          const bool deep = contact <= resolution ? (r1.Length() < contact) : (r1.Length() < reach - resolution);
+          // An endpoint deeper than one coordinate resolution inside contact means the entry did happen
+          // inside the step but cannot be placed.
+          const bool deep = contact <= resolution ? (r1.Length() < contact) : (r1.Length() < contact - resolution);
           // An outside endpoint alone proves nothing: the pair can have entered and left contact before
           // the end.
           if (deep || (ambiguous && r1.Length() >= contact)) found.unrepresentable = true;
@@ -508,16 +514,19 @@ class Motion {
           found.unrepresentable = true;
           continue;
         }
-        double target = first;
-        if (perp2 <= reach * reach) {
-          target = std::max(first, (-std::sqrt(reach * reach - perp2) - t) / length);
-        } else {
-          // The collision is shallower than the landing sphere. Advance past the physical entry along
-          // the chord by the landing depth so the landing is still a representable overlap.
-          target = first + landing / length;
-        }
+        // Land a touching band past the physical first touch along the chord. Using the landing sphere's
+        // entry instead would land at the tangent point for a near-grazing collision, where the normal
+        // velocity has already vanished.
+        double target = first + landing / length;
+        const std::size_t index = i * n + j;
         if (target < 1. - kContactEndMargin) {
-          found.fraction = std::min(found.fraction, target);
+          if (!found.inside || target < found.fraction) {
+            found.fraction = target;
+            found.pairs.clear();
+            if (entering) found.pairs.push_back(index);
+          } else if (target == found.fraction && entering) {
+            found.pairs.push_back(index);
+          }
           found.inside = true;
         } else if (first > kContactEndMargin && first < 1. - kContactEndMargin) {
           // The landing target is at or just past the step end. If the current endpoint already
@@ -526,7 +535,13 @@ class Motion {
           // where the endpoint is past coincidence) still lands on the physical entry.
           const double depth = contact - r1.Length();
           if (depth < 0. || depth > landing + resolution) {
-            found.fraction = std::min(found.fraction, first);
+            if (!found.inside || first < found.fraction) {
+              found.fraction = first;
+              found.pairs.clear();
+              if (entering) found.pairs.push_back(index);
+            } else if (first == found.fraction && entering) {
+              found.pairs.push_back(index);
+            }
             found.inside = true;
           }
         }
@@ -589,11 +604,18 @@ class Motion {
   //        leak its energy away over a run.
   // Returns false when the postconditions could not be established; the caller then leaves the state
   // where it was instead of committing a half-resolved contact.
-  bool resolveContacts(const MotionVec* state, bool atStart) {
+  bool resolveContacts(const MotionVec* state, bool atStart, const std::vector<char>* located) {
     const std::size_t n = m_sys.charges.size();
     if (n < 2) return true;
     const bool first = atStart && m_steps == 0;
-    if (!atStart && contactsResolved()) return true;  // no meaningful overlap: positive gaps are free
+    bool anyLocated = false;
+    if (located)
+      for (const char c : *located)
+        if (c) {
+          anyLocated = true;
+          break;
+        }
+    if (!atStart && !anyLocated && contactsResolved()) return true;
     const double contact = contactDistance();
     const double eps = resolveEpsilon();
     std::vector<char> bounced(n, 0);  // balls that received a genuine elastic impulse in this resolution
@@ -609,11 +631,17 @@ class Motion {
           // overlap is resolved: a positive gap is free motion and the next step locates its contact.
           // On the very first step the radius-proportional touching band also catches a pair already
           // touching (an impact at t = 0).
+          // Impulse authorization: a start-of-step overlap (cleanup), a meaningful post-step overlap,
+          // or a pair with a certified located entry whose endpoint is at the contact within its
+          // representation. Endpoint distance alone authorizes nothing.
+          const double repSlack = std::max(contactSlack(), contactResolution(*state, i, j));
+          const bool atContact = std::abs(len - contact) <= repSlack;
+          const bool isLocated = located && (*located)[i * n + j] != 0 && atContact;
           const bool overlap = atStart ? (len < contact) : (len < contact - eps);
-          if (!overlap && !(first && len <= contact + contactSlack())) continue;
+          if (!overlap && !isLocated && !(first && len <= contact + contactSlack())) continue;
           const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
           const double wa = m_invMass[i], wb = m_invMass[j];
-          if (len < contact) {  // separation is independent of whether the pair is approaching
+          if (len < contact || isLocated) {  // project to 2R best effort; a located impulse follows
             const double gap = contact - len;
             const double share = wa / (wa + wb);
             const Vec3 pa = a.position3() + nrm * (gap * share);
@@ -649,7 +677,7 @@ class Motion {
     // A failed step must leave the caller's system exactly as it was, including any change an initial
     // contact resolution would make. Keep the caller's state for every failure path below.
     const MotionVec original = bounce ? pack() : MotionVec();
-    if (bounce && needsInitialResolution() && !resolveContacts(&original, true)) {
+    if (bounce && needsInitialResolution() && !resolveContacts(&original, true, nullptr)) {
       unpack(original);  // the initial resolution itself could not be settled
       m_unresolved = true;
       return false;
@@ -658,6 +686,7 @@ class Motion {
     double cap = std::numeric_limits<double>::infinity();
     double taken = 0;
     MotionVec next;
+    std::vector<std::size_t> located;
     for (std::size_t attempt = 0;; ++attempt) {
       const double room = std::min(limit, cap);
       next = withSolverFor<MotionVec>(m_set.method, [&](auto& solver) { return stepWith(solver, y, room, taken); });
@@ -676,6 +705,7 @@ class Motion {
         return false;
       }
       if (!touch.inside) break;  // no pair enters a contact during this step
+      if (!touch.pairs.empty()) located = touch.pairs;
       if (attempt + 1 >= kContactAttempts) {
         // No step small enough to be certified contact-free was found. Never step through a pair:
         // report the failure and leave the state where it was.
@@ -689,8 +719,13 @@ class Motion {
       if (!(smaller < cap)) smaller = 0.5 * cap;  // the estimate made no progress; halve
       cap = smaller;
     }
+    std::vector<char> locatedMask;
+    if (bounce && !located.empty()) {
+      locatedMask.assign(m_sys.charges.size() * m_sys.charges.size(), 0);
+      for (const std::size_t idx : located) locatedMask[idx] = 1;
+    }
     unpack(next);
-    if (bounce && !resolveContacts(&y, false)) {
+    if (bounce && !resolveContacts(&y, false, locatedMask.empty() ? nullptr : &locatedMask)) {
       unpack(original);  // no half-resolved state is committed
       m_unresolved = true;
       return false;

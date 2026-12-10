@@ -870,9 +870,45 @@ TEST_CASE("motion: an entry demonstrably after the step is free motion, never a 
     for (int k = 0; k < 100 && !bounced; ++k) {
       REQUIRE(m.step());
       bounced = m.system().charges[1].velocity.X > 0.5;  // the moving ball passes its velocity on
+      if (bounced) {
+        MESSAGE("  contact at t " << m.time() << ", separation " << distance(m.system(), 0, 1) << ", velocities "
+                                  << m.system().charges[0].velocity.X << ", " << m.system().charges[1].velocity.X);
+        CHECK(m.time() == doctest::Approx(8.).epsilon(1e-3));       // within the accepted step of t=8
+        CHECK(distance(m.system(), 0, 1) == doctest::Approx(2.).epsilon(1e-2));
+        CHECK(m.system().charges[0].velocity.X == doctest::Approx(0.).epsilon(1e-9));
+        CHECK(m.system().charges[1].velocity.X == doctest::Approx(1.).epsilon(1e-9));
+      }
     }
-    MESSAGE("  then contacted at t " << m.time() << ", bounced " << bounced);
     CHECK(bounced);
+  }
+}
+
+TEST_CASE("motion: shallow and translated glancing contacts bounce at the analytic time") {
+  // Impact parameters a hair below the contact radius: the overlap at first touch is tiny, but the
+  // collision is real and must bounce in the step containing the analytic contact (t = 0.5), not later.
+  struct Case {
+    double base;
+    double impact;
+  };
+  const Case cases[] = {{0., 2. - 1e-10}, {1e12, 1.99999999}, {1e14, 1.9999}};
+  for (const Case& c : cases) {
+    CAPTURE(c.base);
+    CAPTURE(c.impact);
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(c.base - 5, c.impact, 0), Vec3(10, 0, 0)));
+    s.charges.push_back(body(0, Vec3(c.base + 5, 0, 0), Vec3(-10, 0, 0)));
+    MotionSettings set;
+    set.step = 1.;
+    set.maxStep = 1.;
+    Motion m(s, set);
+    const bool ok = m.step();
+    MESSAGE("shallow glance base " << c.base << ": ok " << ok << ", t " << m.time() << ", v = "
+                                   << m.system().charges[0].velocity.X << ", "
+                                   << m.system().charges[0].velocity.Y);
+    REQUIRE(ok);
+    CHECK(m.time() == doctest::Approx(0.49).epsilon(0.03));  // the first step contains the contact
+    CHECK(m.system().charges[0].velocity.Y > 0.);             // and the impulse happened there
   }
 }
 

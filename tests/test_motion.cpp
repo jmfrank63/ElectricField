@@ -611,6 +611,82 @@ TEST_CASE("motion: a failed step leaves the caller's system exactly as it was") 
   CHECK(m.system().charges[1].position3() == Vec3(0.5, 0, 0));
 }
 
+TEST_CASE("motion: steps that do not reach contact are never failed by the contact guards") {
+  // (a) Tiny balls receding: master steps them; the coordinate-resolution guard must not fire on a
+  //     contact the step never reaches.
+  {
+    ChargeSystem s;
+    s.radius = 1e-20;
+    s.charges.push_back(body(0, Vec3(-1, 0, 0), Vec3(-1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3(1, 0, 0)));
+    MotionSettings set;
+    set.step = 1.;
+    set.maxStep = 1.;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    CHECK(m.time() == 1.);
+    CHECK(m.system().charges[0].position.X == doctest::Approx(-2.).epsilon(1e-12));
+    CHECK(m.system().charges[1].position.X == doctest::Approx(2.).epsilon(1e-12));
+    MESSAGE("tiny receding: time " << m.time() << ", x = " << m.system().charges[0].position.X << ", "
+                                   << m.system().charges[1].position.X);
+  }
+  // (b) Tiny balls approaching, but still almost two units apart when the step ends: no contact yet.
+  {
+    ChargeSystem s;
+    s.radius = 1e-20;
+    s.charges.push_back(body(0, Vec3(-1, 0, 0), Vec3(0.01, 0, 0)));
+    s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3(-0.01, 0, 0)));
+    MotionSettings set;
+    set.step = 1.;
+    set.maxStep = 1.;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    CHECK(distance(m.system(), 0, 1) == doctest::Approx(1.98).epsilon(1e-12));
+    MESSAGE("tiny approaching, no contact yet: distance " << distance(m.system(), 0, 1));
+  }
+  // (c) Ordinary balls translated far from the origin and moving apart: a contact distance of 2 is far
+  //     below the coordinate ulp there, but this step does not reach contact, so it must succeed.
+  {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(1e15 - 10, 0, 0), Vec3(-1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(1e15 + 10, 0, 0), Vec3(1, 0, 0)));
+    MotionSettings set;
+    set.step = 1.;
+    set.maxStep = 1.;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    CHECK(m.time() == 1.);
+    CHECK(distance(m.system(), 0, 1) == doctest::Approx(22.).epsilon(1e-12));
+    MESSAGE("translated receding: time " << m.time() << ", distance " << distance(m.system(), 0, 1));
+  }
+}
+
+TEST_CASE("motion: a sub-resolution receding contact rests instead of thrashing") {
+  // Just above the old velocity threshold the pair cannot leave contact by a representable amount: the
+  // attraction turns it around inside the resolution. That is resting contact, not an impact to locate,
+  // and must make normal-sized progress (the old path hit the step limit).
+  const double speeds[] = {5.01e-13, 1e-11};
+  for (const double v : speeds) {
+    CAPTURE(v);
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3(-v, 0, 0)));
+    s.charges.push_back(body(-1, Vec3(1, 0, 0), Vec3(v, 0, 0)));
+    MotionSettings set;
+    set.tolerance = 1e-10;
+    set.step = 0.02;
+    set.maxStep = 0.02;
+    Motion m(s, set);
+    const MotionStop stop = m.advance(0.02, 100000);
+    MESSAGE("outward " << v << ": stop " << static_cast<int>(stop) << ", steps " << m.steps() << ", time " << m.time()
+                       << ", distance " << distance(m.system(), 0, 1));
+    CHECK(stop != MotionStop::StepLimit);  // never 100,000 micro-steps of thrash
+    CHECK(m.steps() < 1000);
+    if (stop == MotionStop::Reached) CHECK(m.time() == doctest::Approx(0.02).epsilon(1e-12));
+  }
+}
+
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {
   // Radius 1, centres 4 apart. Between touching (2) and coinciding (0) the overlap force applies; at 0 the
   // pair energy is -6/5, so all of -1/4 - (-6/5) = 0.95 is energy of motion there. PassThrough keeps that

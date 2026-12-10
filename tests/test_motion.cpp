@@ -539,6 +539,78 @@ TEST_CASE("motion: an unresolved unequal-mass pile is reported, never silently c
   }
 }
 
+TEST_CASE("motion: an entry time below double precision is reported, not stepped through") {
+  // Radius 1e-20: the balls meet within the step, but the entry time (1 - 1e-20 of the step) is not
+  // representable: it rounds to the step's end. Committing would leave them on the other side without a
+  // bounce, so the step must report Unresolved and change nothing.
+  ChargeSystem s;
+  s.radius = 1e-20;
+  s.charges.push_back(body(0, Vec3(-1, 0, 0), Vec3(1, 0, 0)));
+  s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3(-1, 0, 0)));
+  MotionSettings set;
+  set.step = 1.;
+  set.maxStep = 1.;
+  Motion m(s, set);
+  const bool stepped = m.step();
+  MESSAGE("1e-20 contact: stepped " << stepped << ", unresolved " << m.unresolved() << ", time " << m.time() << ", x = "
+                                     << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X);
+  CHECK_FALSE(stepped);
+  CHECK(m.unresolved());
+  CHECK(m.time() == 0.);
+  CHECK(m.system().charges[0].position.X == -1.);
+  CHECK(m.system().charges[1].position.X == 1.);
+}
+
+TEST_CASE("motion: a separating pair that re-impacts within a step keeps its collision energy") {
+  // Touching balls moving apart at 0.001 each are pulled back by their attraction and genuinely hit
+  // again inside the same step. That is an impact with 1e-6 of collision energy, not resting contact:
+  // its energy must survive (the old sustained-contact path zeroed both velocities).
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3(-0.001, 0, 0)));
+  s.charges.push_back(body(-1, Vec3(1, 0, 0), Vec3(0.001, 0, 0)));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.step = 0.02;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const double energy0 = totals(m.system()).energy();
+  CHECK(energy0 == doctest::Approx(-0.5 + 1e-6).epsilon(1e-12));
+  double fastestSeen = 0;
+  while (m.time() < 0.02) {
+    REQUIRE(m.step());
+    fastestSeen = std::max(fastestSeen, fastest(m.system()));
+  }
+  const double energy = totals(m.system()).energy();
+  MESSAGE("re-impacting pair: " << m.steps() << " steps, energy " << energy << " (was " << energy0 << "), fastest "
+                                << fastestSeen << ", velocities " << m.system().charges[0].velocity.X << ", "
+                                << m.system().charges[1].velocity.X);
+  CHECK(std::abs(energy - energy0) < 1e-9);  // the 1e-6 collision energy is still there
+  CHECK(fastestSeen > 5e-4);                // and the pair is not permanently captured at rest
+}
+
+TEST_CASE("motion: a failed step leaves the caller's system exactly as it was") {
+  // The initial overlap is resolved before the step; the step itself then fails (the tolerance is far
+  // below what any step can reach). The failed step must roll back that initial resolution too, not leave
+  // the separated centres behind.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(+1, Vec3(-0.5, 0, 0), Vec3()));
+  s.charges.push_back(body(-1, Vec3(0.5, 0, 0), Vec3()));
+  MotionSettings set;
+  set.tolerance = 1e-30;
+  set.minStep = 0.001;
+  Motion m(s, set);
+  const bool stepped = m.step();
+  MESSAGE("failed step: stepped " << stepped << ", unresolved " << m.unresolved() << ", time " << m.time() << ", x = "
+                                  << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X);
+  CHECK_FALSE(stepped);
+  CHECK(m.unresolved());
+  CHECK(m.time() == 0.);
+  CHECK(m.system().charges[0].position3() == Vec3(-0.5, 0, 0));
+  CHECK(m.system().charges[1].position3() == Vec3(0.5, 0, 0));
+}
+
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {
   // Radius 1, centres 4 apart. Between touching (2) and coinciding (0) the overlap force applies; at 0 the
   // pair energy is -6/5, so all of -1/4 - (-6/5) = 0.95 is energy of motion there. PassThrough keeps that

@@ -342,6 +342,11 @@ class Motion {
   static constexpr double kContactSlack = 1e-10;    // of the ball radius
   static constexpr double kResolveEpsilon = 1e-12;  // penetration this small is contact, not overlap
   static constexpr double kResolveVelocity = 1e-12; // of the speeds; a slower approach counts as rested
+  // A contact this close to the end of a step cannot be distinguished from the end in double precision.
+  static constexpr double kContactEndMargin = 64. * std::numeric_limits<double>::epsilon();  // of a step
+  // Contact geometry below this many coordinate ulps cannot be represented (a ball far smaller than its
+  // distance from the origin): any contact it takes part in is reported Unresolved.
+  static constexpr double kContactResolution = 64.;
   // Shrinking the step onto a contact needs two or three tries; resolving a pile needs a few passes.
   // These caps only keep a pathological pile from hanging the run. Reaching one makes the step fail
   // (MotionStop::Unresolved) instead of committing a state with a pair still inside a contact.
@@ -361,43 +366,58 @@ class Motion {
     return Vec3(p[3], p[4], p[5]);
   }
 
-  // True when the pair already touched when the step started and was not closing in then: the contact is
-  // sustained, so an approach later in the step is the electric force pressing the balls together rather
-  // than an impact. A fresh approach (a genuine collision) does not satisfy this.
+  // True when the pair already rested at contact when the step started (within the slack) and was not
+  // closing in then: its normal relative velocity was negligible. Then an approach later in the step is
+  // the electric force pressing the balls together rather than an impact. A pair that was separating is
+  // not resting contact: if it turns around and re-enters contact within the step, that is an impact.
   bool touchingBefore(const MotionVec& before, std::size_t i, std::size_t j) const {
     const Vec3 r = positionOf(before, i) - positionOf(before, j);
     const double len = r.Length();
     if (len > contactDistance() + contactSlack()) return false;
     const Vec3 nrm = len > 0 ? r / len : Vec3(1, 0, 0);
-    return (velocityOf(before, i) - velocityOf(before, j)) * nrm >= 0;
+    const Vec3 vi = velocityOf(before, i), vj = velocityOf(before, j);
+    const double vn = (vi - vj) * nrm;
+    return std::abs(vn) <= kResolveVelocity * (1. + vi.Length() + vj.Length());
   }
 
-  // The earliest moment in a step at which a pair comes closer than contact, as a fraction of the step.
-  // The relative path is taken straight between the step's two ends (the solvers keep a step nearly
-  // straight) and the crossing is computed in along-track/perpendicular form. The direct quadratic would
-  // cancel the tiny contact term away when the chord is much longer than the balls, putting the contact
-  // at coincidence instead of at first touch.
-  bool contactInStep(const MotionVec& from, const MotionVec& to, double& fraction) const {
+  // Where a step first meets a contact. `inside` means the contact is certifiably within the step, at
+  // `fraction` of it. `unrepresentable` means a contact was found but cannot be placed in a double: the
+  // entry time rounds to the step's end, or the ball is far smaller than its coordinates. Such a step
+  // cannot be certified and must not be committed (it could silently pass one ball through the other).
+  struct StepContact {
+    double fraction = 1.;
+    bool inside = false;
+    bool unrepresentable = false;
+  };
+
+  // The earliest moment in a step at which a pair comes closer than contact. The relative path is taken
+  // straight between the step's two ends (the solvers keep a step nearly straight) and the crossing is
+  // computed in along-track/perpendicular form. The direct quadratic would cancel the tiny contact term
+  // away when the chord is much longer than the balls, putting the contact at coincidence instead of at
+  // first touch.
+  StepContact contactInStep(const MotionVec& from, const MotionVec& to) const {
     const std::size_t n = m_sys.charges.size();
-    fraction = 1.;
-    if (n < 2) return false;
+    StepContact found;
+    if (n < 2) return found;
     const double contact = contactDistance();
     const double reach = contact - contactSlack();
     const double reach2 = reach * reach;
-    bool found = false;
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = i + 1; j < n; ++j) {
         const Vec3 r0 = positionOf(from, i) - positionOf(from, j);
         const Vec3 r1 = positionOf(to, i) - positionOf(to, j);
         const double len0 = r0.Length();
         const Vec3 n0 = len0 > 0 ? r0 / len0 : Vec3(1, 0, 0);
-        // A pair already resting at contact and not closing in is held there by resolveContacts; do not
-        // shrink the step for the penetration its electric force produces. If the chord would carry it
-        // through to the other side, or drive it more than a radius into the other ball, fall through and
-        // locate the contact (or report the failure) instead of trusting an arbitrary separation normal.
-        if (len0 <= contact + contactSlack() && r1.Length() >= m_sys.radius && r1 * r0 >= 0 &&
-            (velocityOf(from, i) - velocityOf(from, j)) * n0 >= 0)
-          continue;
+        const Vec3 vi = velocityOf(from, i), vj = velocityOf(from, j);
+        const double vn0 = (vi - vj) * n0;
+        // A pair already resting at contact (negligible normal velocity) is held there by resolveContacts;
+        // do not shrink the step for the penetration its electric force produces. A pair that is
+        // separating is not resting: if its chord returns to contact, that re-entry is a real impact and
+        // must be located. If the chord carries the pair through or drives it more than a radius into the
+        // other ball, fall through and locate the contact (or report the failure) instead.
+        const bool resting = len0 <= contact + contactSlack() &&
+                             std::abs(vn0) <= kResolveVelocity * (1. + vi.Length() + vj.Length());
+        if (resting && r1.Length() >= m_sys.radius && r1 * r0 >= 0) continue;
         const Vec3 dr = r1 - r0;
         const double l2 = dr * dr;
         if (!(l2 > 0)) continue;
@@ -407,11 +427,28 @@ class Motion {
         const Vec3 perp = r0 - direction * t;        // its closest distance from the path
         const double perp2 = perp * perp;
         if (perp2 > reach2) continue;                // the straight path misses the contact
+        // A ball far smaller than its coordinates cannot have its contact represented: at this scale the
+        // step can neither be certified nor resolved, so say so instead of stepping through.
+        const Vec3 p0 = positionOf(from, i), p1 = positionOf(from, j);
+        const Vec3 q0 = positionOf(to, i), q1 = positionOf(to, j);
+        const double coordinate = std::max({p0.Length(), p1.Length(), q0.Length(), q1.Length(), contact});
+        const double resolution = kContactResolution * std::numeric_limits<double>::epsilon() * coordinate;
+        if (contact <= resolution) {
+          found.unrepresentable = true;
+          continue;
+        }
         // First crossing of the contact distance, on the way in.
         const double first = (-std::sqrt(reach2 - perp2) - t) / length;
-        if (!(first >= 0.) || first >= 1.) continue;  // contact at the very end is accepted
-        fraction = std::min(fraction, first);
-        found = true;
+        if (first < 0.) continue;                     // the crossing lies behind the start
+        if (first >= 1. - kContactEndMargin) {
+          // The crossing is at (or within rounding of) the step's end. If the pair is already inside
+          // contact there, the entry did happen within the step but its time is not representable: that
+          // step cannot be certified and must not be committed.
+          if (r1.Length() < reach - resolution) found.unrepresentable = true;
+          continue;
+        }
+        found.fraction = std::min(found.fraction, first);
+        found.inside = true;
       }
     }
     return found;
@@ -525,15 +562,13 @@ class Motion {
 
   bool stepUpTo(double limit) {
     const bool bounce = m_set.contact == ContactRule::Bounce;
-    if (bounce) {
-      // A pair that already touches (an initial state, or one left by a previous step) meets or is held
-      // before the step. A resolver that cannot settle it must not leave a half-resolved state behind.
-      const MotionVec before = pack();
-      if (needsResolution() && !resolveContacts(nullptr)) {
-        unpack(before);
-        m_unresolved = true;
-        return false;
-      }
+    // A failed step must leave the caller's system exactly as it was, including any change an initial
+    // contact resolution would make. Keep the caller's state for every failure path below.
+    const MotionVec original = bounce ? pack() : MotionVec();
+    if (bounce && needsResolution() && !resolveContacts(nullptr)) {
+      unpack(original);  // the initial resolution itself could not be settled
+      m_unresolved = true;
+      return false;
     }
     const MotionVec y = pack();
     double cap = std::numeric_limits<double>::infinity();
@@ -543,27 +578,36 @@ class Motion {
       const double room = std::min(limit, cap);
       next = withSolverFor<MotionVec>(m_set.method, [&](auto& solver) { return stepWith(solver, y, room, taken); });
       if (!(taken > 0)) {
+        if (bounce) unpack(original);
         m_unresolved = true;
         return false;
       }
       if (!bounce) break;
-      double fraction = 1.;
-      if (!contactInStep(y, next, fraction)) break;  // no pair enters a contact during this step
+      const StepContact touch = contactInStep(y, next);
+      if (touch.unrepresentable) {
+        // The pair entered contact within this step, but too close to the end for the entry time to be
+        // represented. Committing would silently pass the balls through each other.
+        unpack(original);
+        m_unresolved = true;
+        return false;
+      }
+      if (!touch.inside) break;  // no pair enters a contact during this step
       if (attempt + 1 >= kContactAttempts) {
         // No step small enough to be certified contact-free was found. Never step through a pair:
         // report the failure and leave the state where it was.
+        unpack(original);
         m_unresolved = true;
         return false;
       }
       // Land on the contact instead of stepping through it, so the collision happens where the potential
       // is continuous and the bounce itself keeps the energy exactly.
-      double smaller = std::min(cap, std::max(fraction, 1e-9) * taken);
+      double smaller = std::min(cap, std::max(touch.fraction, 1e-9) * taken);
       if (!(smaller < cap)) smaller = 0.5 * cap;  // the estimate made no progress; halve
       cap = smaller;
     }
     unpack(next);
     if (bounce && !resolveContacts(&y)) {
-      unpack(y);  // no half-resolved state is committed
+      unpack(original);  // no half-resolved state is committed
       m_unresolved = true;
       return false;
     }

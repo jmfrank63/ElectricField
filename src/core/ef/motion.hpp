@@ -373,6 +373,14 @@ class Motion {
   double contactDistance() const { return 2. * m_sys.radius; }
   double contactSlack() const { return kContactSlack * m_sys.radius; }
   double resolveEpsilon() const { return kResolveEpsilon * m_sys.radius; }
+  // The band around contact within which the resolver acts: overlapped, or within contact by only the
+  // coordinate rounding (so a landing at contact is caught) - never the full slack. A genuine gap above
+  // the resolution, even if smaller than the slack, is a real separation and must be left to the motion.
+  double contactBand(const Vec3& a, const Vec3& b) const {
+    const double coordinate = std::max({a.Length(), b.Length(), contactDistance()});
+    const double rounding = kContactResolution * std::numeric_limits<double>::epsilon() * coordinate;
+    return contactDistance() + std::max(resolveEpsilon(), rounding);
+  }
 
   static Vec3 positionOf(const MotionVec& y, std::size_t i) {
     const double* p = &y.v[kPerCharge * i];
@@ -405,7 +413,7 @@ class Motion {
   bool restingContact(const MotionVec& state, std::size_t i, std::size_t j, double step) const {
     const Vec3 r = positionOf(state, i) - positionOf(state, j);
     const double len = r.Length();
-    if (len > contactDistance() + contactSlack()) return false;
+    if (len > contactBand(positionOf(state, i), positionOf(state, j))) return false;
     const double resolution = contactResolution(state, i, j);
     // At a scale where the contact distance itself is below the coordinate resolution, the contact is
     // unrepresentable (case 3), not resting: do not silently absorb a real collision there.
@@ -416,15 +424,18 @@ class Motion {
     const double qq = static_cast<double>(m_sys.charges[i].charge) * static_cast<double>(m_sys.charges[j].charge);
     // Signed relative normal acceleration, positive when the electric force pushes the centres apart.
     const double accel = qq * pairForce(len, m_sys.radius) * (m_invMass[i] + m_invMass[j]);
-    double excursion = 0.;
+    double further = 0.;
     if (vn > 0. && accel < 0.) {
-      excursion = vn * vn / (-2. * accel);  // separating, pulled back: the turning amplitude
+      further = vn * vn / (-2. * accel);  // separating, pulled back: the turning amplitude
     } else if (vn < 0. && accel > 0.) {
-      excursion = vn * vn / (2. * accel);  // closing, pushed back: the turning amplitude
+      further = vn * vn / (2. * accel);  // closing, pushed back: the turning amplitude
     } else if (vn != 0.) {
-      excursion = std::abs(vn) * step;  // it does not turn; the force-driven part is the contact constraint
+      further = std::abs(vn) * step;  // it does not turn; the force-driven part is the contact constraint
     }
-    return excursion <= contactResolution(state, i, j);
+    // The whole excursion from contact is the gap already reached plus whatever more the pair can still
+    // do. Missing the gap would absorb a resolvable separation near its turning point (and its energy).
+    const double gap = std::max(0., len - contactDistance());
+    return gap + further <= resolution;
   }
 
   // Where a step first meets a contact. `inside` means the contact is certifiably within the step, at
@@ -471,11 +482,14 @@ class Motion {
         if (first < 0.) continue;                 // the crossing lies behind the start (receding)
         const double resolution = contactResolution(from, to, i, j);
         if (first >= 1. - kContactEndMargin) {
-          // The entry is at (or within rounding of) the step's end. If the pair nevertheless ended
-          // meaningfully inside contact, the entry happened within the step but cannot be placed: that
-          // step must not be committed. Otherwise it is no contact on this step.
+          // The entry time is at/after the step's end as far as a double can tell. If the chord's
+          // closest approach still lies inside the step, the pair was on a contact course and entered
+          // (and possibly left) contact within the margin: the entry time is not representable, so this
+          // step must not be committed. An endpoint meaningfully inside is the same. An endpoint outside
+          // alone proves nothing, because the pair can have entered and left contact before the end.
+          const bool onCourse = (-t / length) < 1.;
           const bool inside = contact <= resolution ? (r1.Length() < contact) : (r1.Length() < reach - resolution);
-          if (inside) found.unrepresentable = true;
+          if (onCourse || inside) found.unrepresentable = true;
           continue;
         }
         // 3. The entry is inside the step, but a contact below the coordinate resolution cannot be placed.
@@ -495,14 +509,14 @@ class Motion {
   bool needsResolution() const {
     const std::size_t n = m_sys.charges.size();
     const double contact = contactDistance();
-    const double slack = contactSlack();
     const double eps = resolveEpsilon();
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = i + 1; j < n; ++j) {
-        const Vec3 d = m_sys.charges[i].position3() - m_sys.charges[j].position3();
+        const Vec3 pi = m_sys.charges[i].position3(), pj = m_sys.charges[j].position3();
+        const Vec3 d = pi - pj;
         const double len = d.Length();
         if (len < contact - eps) return true;  // overlap: always separated, approaching or not
-        if (len <= contact + slack) {
+        if (len <= contactBand(pi, pj)) {
           const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
           if ((m_sys.charges[i].velocity - m_sys.charges[j].velocity) * nrm < 0) return true;
         }
@@ -516,14 +530,14 @@ class Motion {
   bool contactsResolved() const {
     const std::size_t n = m_sys.charges.size();
     const double contact = contactDistance();
-    const double slack = contactSlack();
     const double eps = resolveEpsilon();
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = i + 1; j < n; ++j) {
-        const Vec3 d = m_sys.charges[i].position3() - m_sys.charges[j].position3();
+        const Vec3 pi = m_sys.charges[i].position3(), pj = m_sys.charges[j].position3();
+        const Vec3 d = pi - pj;
         const double len = d.Length();
         if (len < contact - eps) return false;
-        if (len <= contact + slack) {
+        if (len <= contactBand(pi, pj)) {
           const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
           const double vn = (m_sys.charges[i].velocity - m_sys.charges[j].velocity) * nrm;
           const double scale = 1. + m_sys.charges[i].velocity.Length() + m_sys.charges[j].velocity.Length();
@@ -554,7 +568,6 @@ class Motion {
     const std::size_t n = m_sys.charges.size();
     if (n < 2 || !needsResolution()) return true;
     const double contact = contactDistance();
-    const double slack = contactSlack();
     std::vector<char> bounced(n, 0);  // balls that received a genuine elastic impulse in this resolution
     for (std::size_t pass = 0; pass < kResolverPasses; ++pass) {
       for (std::size_t i = 0; i < n; ++i) {
@@ -563,7 +576,7 @@ class Motion {
           Charge& b = m_sys.charges[j];
           const Vec3 d = a.position3() - b.position3();
           const double len = d.Length();
-          if (len > contact + slack) continue;
+          if (len > contactBand(a.position3(), b.position3())) continue;
           const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
           const double wa = m_invMass[i], wb = m_invMass[j];
           if (len < contact) {  // separation is independent of whether the pair is approaching

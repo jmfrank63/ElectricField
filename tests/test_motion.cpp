@@ -687,6 +687,72 @@ TEST_CASE("motion: a sub-resolution receding contact rests instead of thrashing"
   }
 }
 
+TEST_CASE("motion: a near-end in-and-out crossing is reported, never tunnelled") {
+  // A step just over the contact time lets the pair enter and leave contact within the last few ulps of
+  // the step. The endpoint is then outside contact again, but that alone cannot certify "no contact":
+  // the chord's closest approach is still inside the step, so the entry time is not representable.
+  const double steps[] = {1., std::nextafter(1., 2.), 1. + 1e-15, 1. + 1e-14};
+  for (const double h : steps) {
+    CAPTURE(h);
+    ChargeSystem s;
+    s.radius = 1e-20;
+    s.charges.push_back(body(0, Vec3(-1, 0, 0), Vec3(1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3(-1, 0, 0)));
+    MotionSettings set;
+    set.step = h;
+    set.maxStep = h;
+    Motion m(s, set);
+    const bool stepped = m.step();
+    MESSAGE("step " << h << ": stepped " << stepped << ", unresolved " << m.unresolved() << ", time " << m.time()
+                    << ", x = " << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X);
+    CHECK_FALSE(stepped);
+    CHECK(m.unresolved());
+    CHECK(m.time() == 0.);
+    CHECK(m.system().charges[0].position.X == -1.);
+    CHECK(m.system().charges[1].position.X == 1.);
+    CHECK(m.system().charges[0].velocity.X == 1.);
+    CHECK(m.system().charges[1].velocity.X == -1.);
+  }
+}
+
+TEST_CASE("motion: a resolvable separating excursion is not absorbed at its turning point") {
+  // Outward at 1e-6 (and 5e-6) each, the pair climbs a real gap above contact (4v^2), turns around and
+  // comes back. Near the turning point the remaining velocity is tiny, but the gap already reached is
+  // resolvable: the pair must not be classified as resting and captured there.
+  const double speeds[] = {1e-6, 5e-6};
+  for (const double v : speeds) {
+    CAPTURE(v);
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3(-v, 0, 0)));
+    s.charges.push_back(body(-1, Vec3(1, 0, 0), Vec3(v, 0, 0)));
+    MotionSettings set;
+    set.tolerance = 1e-10;
+    set.step = 0.02;
+    set.maxStep = 0.02;
+    Motion m(s, set);
+    const double energy0 = totals(m.system()).energy();
+    double maxGap = 0, worstEnergy = 0, previousGap = 0;
+    bool turned = false;
+    for (int k = 0; k < 200000; ++k) {
+      REQUIRE(m.step());
+      const double gap = distance(m.system(), 0, 1) - 2.;
+      maxGap = std::max(maxGap, gap);
+      worstEnergy = std::max(worstEnergy, std::abs(totals(m.system()).energy() - energy0));
+      if (gap > 0. && gap < previousGap) {
+        turned = true;
+        break;
+      }
+      previousGap = gap;
+    }
+    MESSAGE("outward " << v << ": " << m.steps() << " steps, turned " << turned << ", max gap " << maxGap
+                       << ", energy error " << worstEnergy);
+    CHECK(turned);
+    CHECK(maxGap > 2. * v * v);  // the resolvable excursion (about 4 v^2) is really there
+    CHECK(worstEnergy < 1e-14);
+  }
+}
+
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {
   // Radius 1, centres 4 apart. Between touching (2) and coinciding (0) the overlap force applies; at 0 the
   // pair energy is -6/5, so all of -1/4 - (-6/5) = 0.95 is energy of motion there. PassThrough keeps that

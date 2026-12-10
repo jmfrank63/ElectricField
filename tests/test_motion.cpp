@@ -1095,6 +1095,7 @@ TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the or
   // is representable and the bounce keeps the energy exactly, like the same pair at the origin.
   const double bases[] = {0., 1e15};
   double after[2] = {0, 0}, energyError[2] = {0, 0};
+  std::size_t rebases[2] = {0, 0};
   for (int k = 0; k < 2; ++k) {
     ChargeSystem s;
     s.radius = 1;
@@ -1105,6 +1106,7 @@ TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the or
     set.step = 0.05;
     set.maxStep = 0.05;
     Motion m(s, set);
+    rebases[k] = m.rebases();
     const double e0 = totals(m.system()).energy();
     bool hit = false;
     for (int i = 0; i < 20 && !hit; ++i) {
@@ -1115,10 +1117,12 @@ TEST_CASE("motion: rebasing makes a head-on bounce at 1e15 as exact as at the or
         energyError[k] = std::abs(totals(m.system()).energy() - e0);
       }
     }
-    MESSAGE("rebased head-on base " << bases[k] << ": hit " << hit << ", v0 " << after[k] << ", energy error "
-                                    << energyError[k]);
+    MESSAGE("rebased head-on base " << bases[k] << ": rebases " << rebases[k] << ", hit " << hit << ", v0 " << after[k]
+                                    << ", energy error " << energyError[k]);
     REQUIRE(hit);
   }
+  CHECK(rebases[0] == 0);   // origin: no shift needed
+  CHECK(rebases[1] == 1);   // 1e15: the safe x component is removed once
   CHECK(after[0] == -10.);
   CHECK(after[1] == doctest::Approx(after[0]).epsilon(1e-12));
   CHECK(energyError[1] <= energyError[0] + 1e-12);
@@ -1175,7 +1179,7 @@ TEST_CASE("motion: rebasing triggers on internal coordinates, rarely, without di
     CHECK(m.system().charges[0].position.X == doctest::Approx(1e7 * m.time() - 2.).epsilon(1e-12));
   }
   // (c) One uniform offset vector for all axes: an x-offset of 1e14 and a y-offset of 0 must not
-  //     disturb the small y separation (a per-axis or cross-axis offset would).
+  //     disturb the small y separation (a cross-axis offset would).
   {
     ChargeSystem s;
     s.radius = 1;
@@ -1193,6 +1197,63 @@ TEST_CASE("motion: rebasing triggers on internal coordinates, rarely, without di
     CHECK(d.X == doctest::Approx(-2.).epsilon(1e-12));
     CHECK(d.Y == doctest::Approx(2e-3).epsilon(1e-9));
   }
+}
+
+TEST_CASE("motion: a huge translation does not round away a small representable gap") {
+  // Reviewer reproduction: three neutral balls at (B,0), (B,2.0001), (B,1e13); the first pair has a
+  // 1e-4 contact gap. At B=1e20 the huge x translation is safe to remove (all x equal), but the huge
+  // y-centre (~3.33e12) is not: subtracting it would round the 1e-4 gap to 0 and manufacture a collision.
+  // The x axis is rebased and the y axis is left alone, so the y trajectory is exactly the origin's.
+  const auto make = [](double B) {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(B, 0, 0), Vec3(0, 1, 0)));
+    s.charges.push_back(body(0, Vec3(B, 2.0001, 0), Vec3()));
+    s.charges.push_back(body(0, Vec3(B, 1e13, 0), Vec3()));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 1e-5;
+    set.maxStep = 1e-5;
+    return Motion(s, set);
+  };
+  Motion origin = make(0.);
+  Motion far = make(1e20);
+  const double gapOrigin =
+      (origin.system().charges[0].position3() - origin.system().charges[1].position3()).Length() - 2.;
+  const double gapFar = (far.system().charges[0].position3() - far.system().charges[1].position3()).Length() - 2.;
+  MESSAGE("huge translation: rebases " << far.rebases() << ", gap at origin " << gapOrigin << ", gap at 1e20 " << gapFar);
+  CHECK(far.rebases() == 1);              // the safe x component was removed, once
+  CHECK(gapOrigin == doctest::Approx(1e-4).epsilon(1e-9));
+  CHECK(gapFar == doctest::Approx(gapOrigin).epsilon(1e-12));  // constructor did not alter geometry
+  CHECK(gapFar > 0.);                                          // no manufactured collision
+  for (int k = 0; k < 40; ++k) {
+    REQUIRE(origin.step());
+    REQUIRE(far.step());
+    // An x-only shift leaves the y dynamics bit-identical: the first pair approaches and bounces alike.
+    CHECK(far.system().charges[0].position.Y == origin.system().charges[0].position.Y);
+    CHECK(far.system().charges[1].position.Y == origin.system().charges[1].position.Y);
+    CHECK(far.system().charges[0].velocity.Y == origin.system().charges[0].velocity.Y);
+    CHECK(far.system().charges[1].velocity.Y == origin.system().charges[1].velocity.Y);
+  }
+}
+
+TEST_CASE("motion: a huge x translation with safe large-y geometry rebases exactly") {
+  // The x coordinates share one huge value (safe to remove), and y is a well-separated pair (safe too):
+  // both axes rebase and the 8-unit separation survives exactly.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(1e20, 0, 0), Vec3()));
+  s.charges.push_back(body(0, Vec3(1e20, 8, 0), Vec3()));
+  MotionSettings set;
+  set.method = Method::RK4;
+  set.step = 0.5;
+  set.maxStep = 0.5;
+  Motion m(s, set);
+  MESSAGE("mixed safe: rebases " << m.rebases() << ", separation " << distance(m.system(), 0, 1));
+  CHECK(m.rebases() == 1);
+  CHECK(distance(m.system(), 0, 1) == doctest::Approx(8.).epsilon(1e-12));
+  REQUIRE(m.step());
+  CHECK(distance(m.system(), 0, 1) == doctest::Approx(8.).epsilon(1e-12));
 }
 
 TEST_CASE("motion: a shortened step does not widen the endpoint tolerance for other pairs") {

@@ -223,7 +223,10 @@ class Motion {
   // coordinates grow far (kRebaseRatio times) beyond the system's own extent: after a rebase they sit
   // near the centre of mass, so the trigger cannot fire again until the system genuinely drifts that far
   // in the internal frame. Triggering on the reconstructed absolute position instead would re-fire every
-  // step (small internal + large offset) and round the offset away.
+  // step (small internal + large offset) and round the offset away. Rebasing is further guarded so it
+  // only ever preserves all representable adjacent gaps (64 ulps) and pair separations; an axis whose
+  // shift would damage them keeps its coordinate, and if nothing is safe the run stays in the caller's
+  // frame. See safeOffset().
   static constexpr double kRebaseRatio = 1e6;
 
   // Largest distance between two centres; the ball radius when there is only one charge.
@@ -247,18 +250,79 @@ class Motion {
     return mass > 0 ? c / mass : c;
   }
 
-  // Move the internal origin to the centre of mass. Relative positions are recomputed from relative
-  // quantities only (x - centre), so the shift is itself well conditioned; the offset absorbs the centre.
-  // The offset is one vector applied identically to every charge and every axis, so it cannot distort a
-  // separation: differences only ever see rounding of the shared shift, never a per-axis rescale.
-  void rebase() {
+  // The ulp of a double at magnitude |x| (0 for zero / non-finite).
+  static double ulpAt(double x) {
+    const double a = std::abs(x);
+    if (!(a > 0.) || !std::isfinite(a)) return 0.;
+    return std::nextafter(a, std::numeric_limits<double>::infinity()) - a;
+  }
+
+  // Would shifting every coordinate on one axis by `c` preserve that axis's representable gaps? Two
+  // distinct coordinates closer than 64 ulps of c would collapse to the same value (or round by more
+  // than their gap); equal coordinates stay equal under a uniform shift. This is the per-axis minimal-gap
+  // test: a huge x translation must not be allowed to decide the fate of a small y structure.
+  bool axisShiftSafe(int axis, double c) const {
+    const double u = ulpAt(c);
+    if (u == 0.) return true;
+    std::vector<double> v;
+    v.reserve(m_sys.charges.size());
+    for (const Charge& ch : m_sys.charges) v.push_back(axis == 0 ? ch.position.X : axis == 1 ? ch.position.Y : ch.z);
+    std::sort(v.begin(), v.end());
+    for (std::size_t i = 1; i < v.size(); ++i) {
+      if (v[i] == v[i - 1]) continue;  // identical coordinates stay identical under a uniform shift
+      if (v[i] - v[i - 1] < 64. * u) return false;
+    }
+    return true;
+  }
+
+  // Does subtracting `off` preserve every pair separation to the representation of that separation? A
+  // rebase that would move a gap by more than 64 ulps of its own scale can flip a contact decision (e.g.
+  // a 1e-4 gap under a 1e12 centre component), so it must not happen.
+  bool shiftPreservesSeparations(const Vec3& off) const {
+    const double contact = contactDistance();
+    for (std::size_t i = 0; i < m_sys.charges.size(); ++i) {
+      for (std::size_t j = i + 1; j < m_sys.charges.size(); ++j) {
+        const Vec3 pi = m_sys.charges[i].position3(), pj = m_sys.charges[j].position3();
+        const double oldSep = (pi - pj).Length();
+        const double newSep = ((pi - off) - (pj - off)).Length();
+        const double bound = 64. * std::numeric_limits<double>::epsilon() * std::max(oldSep, contact);
+        if (std::abs(newSep - oldSep) > bound) return false;
+      }
+    }
+    return true;
+  }
+
+  // The safe origin shift: include a centre component only when shifting that axis keeps its representable
+  // gaps, and only when the resulting shift preserves every pair separation. An unsafe axis keeps its
+  // coordinate (that offset component stays 0), so a huge x translation can be removed while a small y
+  // contact structure is left intact. Returns zero when no safe shift exists: the run then honestly stays
+  // in the caller's frame. The result is still one vector applied identically to every charge.
+  Vec3 safeOffset() const {
     const Vec3 centre = relativeCentre();
+    const double c[3] = {centre.X, centre.Y, centre.Z};
+    Vec3 off;
+    for (int a = 0; a < 3; ++a) {
+      if (c[a] == 0. || !axisShiftSafe(a, c[a])) continue;
+      Vec3 axisOff;
+      if (a == 0) axisOff.X = c[a];
+      if (a == 1) axisOff.Y = c[a];
+      if (a == 2) axisOff.Z = c[a];
+      if (!shiftPreservesSeparations(axisOff)) continue;
+      if (a == 0) off.X = c[a];
+      if (a == 1) off.Y = c[a];
+      if (a == 2) off.Z = c[a];
+    }
+    if (!shiftPreservesSeparations(off)) return Vec3{};
+    return off;
+  }
+
+  void applyOffset(const Vec3& off) {
     for (Charge& ch : m_sys.charges) {
-      const Vec3 x = ch.position3() - centre;
+      const Vec3 x = ch.position3() - off;
       ch.position = Vec2(x.X, x.Y);
       ch.z = x.Z;
     }
-    m_offset += centre;
+    m_offset += off;
     ++m_rebases;
     m_work = m_sys;
     syncView();
@@ -266,16 +330,22 @@ class Motion {
 
   // Trigger on the internal coordinates only. After a rebase these are near the centre of mass (small),
   // so this is a rare event, not a per-step one; it fires again only when the system has drifted
-  // kRebaseRatio extents in the internal frame.
+  // kRebaseRatio extents in the internal frame. The safe-shift guard is re-evaluated each time: it may
+  // refuse an axis forever if the geometry there cannot survive the rounding, which is the honest outcome.
   void maybeRebase() {
     if (m_sys.charges.empty()) return;
     const double scale = std::max(extent(), std::numeric_limits<double>::min());
+    bool far = false;
     for (const Charge& ch : m_sys.charges) {
       if (ch.position3().Length() > kRebaseRatio * scale) {
-        rebase();
-        return;
+        far = true;
+        break;
       }
     }
+    if (!far) return;
+    const Vec3 off = safeOffset();
+    if (off.X == 0. && off.Y == 0. && off.Z == 0.) return;  // nothing safe to shift
+    applyOffset(off);
   }
 
   // Refresh the caller's view: internal positions plus the (single, uniform) offset.

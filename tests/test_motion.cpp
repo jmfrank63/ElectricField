@@ -411,6 +411,134 @@ TEST_CASE("motion: a three-ball cascade resolves and keeps momentum and energy")
   CHECK(m.system().charges[1].velocity.X == doctest::Approx(0.).epsilon(1e-12));
 }
 
+TEST_CASE("motion: contact is found at first touch when the balls are tiny compared with the step") {
+  // The relative chord of one step is 2 long while the balls are 1e-9. A quadratic written as
+  // b^2 - a (r^2 - R^2) loses the contact term there and would put the contact at coincidence, so the
+  // pair would end up on the other side without ever bouncing.
+  ChargeSystem s;
+  s.radius = 1e-9;
+  s.charges.push_back(body(0, Vec3(-1, 0, 0), Vec3(1, 0, 0)));
+  s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3(-1, 0, 0)));
+  MotionSettings set;
+  set.step = 1.;
+  set.maxStep = 1.;
+  set.tolerance = 1e-9;
+  Motion m(s, set);
+  REQUIRE(m.step());
+  MESSAGE("tiny balls after one step: x = " << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X
+                                           << ", v = " << m.system().charges[0].velocity.X << ", "
+                                           << m.system().charges[1].velocity.X);
+  CHECK(m.system().charges[0].position.X < 0.);  // still on their own sides: not passed through
+  CHECK(m.system().charges[1].position.X > 0.);
+  CHECK(m.system().charges[0].velocity.X == doctest::Approx(-1.).epsilon(1e-12));  // and bounced
+  CHECK(m.system().charges[1].velocity.X == doctest::Approx(1.).epsilon(1e-12));
+  CHECK(distance(m.system(), 0, 1) >= 2e-9 * (1. - 1e-9));
+}
+
+TEST_CASE("motion: a pair pressed together rests at contact instead of micro-bouncing") {
+  // Two opposite unit charges just touching and at rest: the electric force keeps pressing them together,
+  // but hard balls cannot move in. Resting-contact handling holds them at 2R instead of turning every
+  // step's tiny forced approach into an elastic micro-impact (which used to hit the step limit almost at
+  // once). The energy removed by the projection is bounded and small.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3()));
+  s.charges.push_back(body(-1, Vec3(1, 0, 0), Vec3()));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const double energy0 = totals(m.system()).energy();
+  CHECK(energy0 == doctest::Approx(-0.5));
+  REQUIRE(m.advance(1., 100000) == MotionStop::Reached);
+  const double drift = std::abs(totals(m.system()).energy() - energy0);
+  MESSAGE("resting pair for 1 time unit: " << m.steps() << " steps, distance " << distance(m.system(), 0, 1)
+                                           << ", energy drift " << drift);
+  CHECK(m.steps() < 1000);                                          // bounded progress, no micro-impacts
+  CHECK(distance(m.system(), 0, 1) >= 2. - 1e-9);                   // held at contact
+  CHECK(m.system().charges[0].velocity.Length() < 1e-9);            // and at rest
+  CHECK(m.system().charges[1].velocity.Length() < 1e-9);
+  CHECK(drift < 1e-6);                                              // bounded energy loss
+}
+
+TEST_CASE("motion: a slightly overlapped stationary pair is pushed back out to contact") {
+  // Nothing approaches this neutral pair and the overlap is only 5e-11, but hard balls may not rest
+  // inside each other: separation is a position correction, independent of impulse eligibility.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-1. + 2.5e-11, 0, 0), Vec3()));
+  s.charges.push_back(body(0, Vec3(1. - 2.5e-11, 0, 0), Vec3()));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  Motion m(s, set);
+  const double com = totals(m.system()).centreOfMass.X;
+  REQUIRE(m.step());
+  CHECK(distance(m.system(), 0, 1) == doctest::Approx(2.).epsilon(1e-12));
+  CHECK(totals(m.system()).centreOfMass.X == doctest::Approx(com).epsilon(1e-12));
+}
+
+TEST_CASE("motion: separating overlapped balls share the correction by inverse mass") {
+  // Balls of mass 1 and 4 overlap by 1: the light one must move 4/5 of the gap and the heavy one 1/5,
+  // so the centre of mass stays put.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-0.5, 0, 0), Vec3(), 1));
+  s.charges.push_back(body(0, Vec3(0.5, 0, 0), Vec3(), 4));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  Motion m(s, set);
+  const double com = totals(m.system()).centreOfMass.X;
+  REQUIRE(m.step());
+  MESSAGE("position correction shares: x = " << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X);
+  CHECK(m.system().charges[0].position.X == doctest::Approx(-1.3).epsilon(1e-12));
+  CHECK(m.system().charges[1].position.X == doctest::Approx(0.7).epsilon(1e-12));
+  CHECK(totals(m.system()).centreOfMass.X == doctest::Approx(com).epsilon(1e-12));
+}
+
+TEST_CASE("motion: an unresolved unequal-mass pile is reported, never silently committed") {
+  // Two heavy balls close in on a light one that is already touching both. Pairwise resolution can rattle
+  // this pile; if it cannot establish its postconditions, the step must fail honestly instead of
+  // advancing with a contact still rapidly approaching (the old code returned with min distance
+  // 1.999999999995268 and the light ball at about -76).
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-2, 0, 0), Vec3(1, 0, 0), 10000));
+  s.charges.push_back(body(0, Vec3(0, 0, 0), Vec3(), 1));
+  s.charges.push_back(body(0, Vec3(2, 0, 0), Vec3(-1, 0, 0), 10000));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.step = 1e-3;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const bool stepped = m.step();
+  const MotionTotals after = totals(m.system());
+  MESSAGE("unequal-mass pile: stepped " << stepped << ", unresolved " << m.unresolved() << ", time " << m.time()
+                                        << ", velocities " << m.system().charges[0].velocity.X << ", "
+                                        << m.system().charges[1].velocity.X << ", " << m.system().charges[2].velocity.X
+                                        << ", momentum " << after.momentum.X << ", energy " << after.energy());
+  const bool honest = stepped || m.unresolved();
+  CHECK(honest);  // one or the other, never a silent success
+  if (!stepped) {
+    CHECK(m.unresolved());
+    CHECK(m.time() == 0.);
+  } else {
+    // A committed step must satisfy the resolver's postconditions and keep the totals.
+    CHECK(after.energy() == doctest::Approx(10000.).epsilon(1e-12));
+    CHECK(std::abs(after.momentum.X) < 1e-6);
+    for (std::size_t a = 0; a < 3; ++a)
+      for (std::size_t b = a + 1; b < 3; ++b) {
+        const Vec3 d = m.system().charges[a].position3() - m.system().charges[b].position3();
+        const double len = d.Length();
+        CHECK(len >= 2. - 1e-8);
+        if (len <= 2. + 1e-6) {
+          const Vec3 nrm = d / len;
+          const double vn = (m.system().charges[a].velocity - m.system().charges[b].velocity) * nrm;
+          CHECK(vn >= -1e-6 * (1. + m.system().charges[a].velocity.Length() + m.system().charges[b].velocity.Length()));
+        }
+      }
+  }
+}
+
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {
   // Radius 1, centres 4 apart. Between touching (2) and coinciding (0) the overlap force applies; at 0 the
   // pair energy is -6/5, so all of -1/4 - (-6/5) = 0.95 is energy of motion there. PassThrough keeps that

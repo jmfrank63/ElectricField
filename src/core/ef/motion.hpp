@@ -82,7 +82,9 @@ inline constexpr double kMinMotionRadius = 1.;
 // What two balls do when their centres come within 2R of each other (R = the system's ball radius).
 //  Bounce:      hard balls meet elastically (EMF-11, the default). The normal part of the relative
 //               velocity reverses as in a frictionless 1-D collision, the tangential part continues;
-//               the balls never overlap. This is what makes a pair of balls stay separate.
+//               the balls never overlap, and a pair the electric force presses together rests at
+//               contact instead of rattling. A contact that cannot be resolved makes the step report
+//               Unresolved rather than passing a ball through another.
 //  PassThrough: the older behaviour (EMF-10): the overlap force is finite, so the balls pass through
 //               each other. Kept as a per-configuration setting for comparison.
 enum class ContactRule { Bounce, PassThrough };
@@ -337,65 +339,95 @@ class Motion {
   // A pair counts as touching slightly before the mathematical 2R: a step is found to reach contact by
   // its two ends, so it can land a hair inside. The margin bounds what putting the balls back to 2R
   // costs; the potential and force join Coulomb smoothly at 2R, so this costs a fraction of the energy.
-  static constexpr double kContactSlack = 1e-10;  // of the ball radius
-  // Shrinking the step onto a contact needs two or three tries. This cap only keeps a pathological
-  // pile of balls from hanging the run; an overlap that survives it is put back to 2R as it is.
+  static constexpr double kContactSlack = 1e-10;    // of the ball radius
+  static constexpr double kResolveEpsilon = 1e-12;  // penetration this small is contact, not overlap
+  static constexpr double kResolveVelocity = 1e-12; // of the speeds; a slower approach counts as rested
+  // Shrinking the step onto a contact needs two or three tries; resolving a pile needs a few passes.
+  // These caps only keep a pathological pile from hanging the run. Reaching one makes the step fail
+  // (MotionStop::Unresolved) instead of committing a state with a pair still inside a contact.
   static constexpr std::size_t kContactAttempts = 64;
+  static constexpr std::size_t kResolverPasses = 256;
 
   double contactDistance() const { return 2. * m_sys.radius; }
   double contactSlack() const { return kContactSlack * m_sys.radius; }
+  double resolveEpsilon() const { return kResolveEpsilon * m_sys.radius; }
 
   static Vec3 positionOf(const MotionVec& y, std::size_t i) {
     const double* p = &y.v[kPerCharge * i];
     return Vec3(p[0], p[1], p[2]);
   }
+  static Vec3 velocityOf(const MotionVec& y, std::size_t i) {
+    const double* p = &y.v[kPerCharge * i];
+    return Vec3(p[3], p[4], p[5]);
+  }
+
+  // True when the pair already touched when the step started and was not closing in then: the contact is
+  // sustained, so an approach later in the step is the electric force pressing the balls together rather
+  // than an impact. A fresh approach (a genuine collision) does not satisfy this.
+  bool touchingBefore(const MotionVec& before, std::size_t i, std::size_t j) const {
+    const Vec3 r = positionOf(before, i) - positionOf(before, j);
+    const double len = r.Length();
+    if (len > contactDistance() + contactSlack()) return false;
+    const Vec3 nrm = len > 0 ? r / len : Vec3(1, 0, 0);
+    return (velocityOf(before, i) - velocityOf(before, j)) * nrm >= 0;
+  }
 
   // The earliest moment in a step at which a pair comes closer than contact, as a fraction of the step.
-  // The relative path between the step's two ends is taken as straight, which is what the solvers' step
-  // size keeps it; the step is shortened to that fraction and tested again. This finds the contact even
-  // when a single large step would jump straight through a pair.
+  // The relative path is taken straight between the step's two ends (the solvers keep a step nearly
+  // straight) and the crossing is computed in along-track/perpendicular form. The direct quadratic would
+  // cancel the tiny contact term away when the chord is much longer than the balls, putting the contact
+  // at coincidence instead of at first touch.
   bool contactInStep(const MotionVec& from, const MotionVec& to, double& fraction) const {
     const std::size_t n = m_sys.charges.size();
     fraction = 1.;
     if (n < 2) return false;
-    const double reach = contactDistance() - contactSlack();
+    const double contact = contactDistance();
+    const double reach = contact - contactSlack();
     const double reach2 = reach * reach;
     bool found = false;
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = i + 1; j < n; ++j) {
         const Vec3 r0 = positionOf(from, i) - positionOf(from, j);
         const Vec3 r1 = positionOf(to, i) - positionOf(to, j);
+        const double len0 = r0.Length();
+        const Vec3 n0 = len0 > 0 ? r0 / len0 : Vec3(1, 0, 0);
+        // A pair already resting at contact and not closing in is held there by resolveContacts; do not
+        // shrink the step for the penetration its electric force produces. If the chord would carry it
+        // through to the other side, or drive it more than a radius into the other ball, fall through and
+        // locate the contact (or report the failure) instead of trusting an arbitrary separation normal.
+        if (len0 <= contact + contactSlack() && r1.Length() >= m_sys.radius && r1 * r0 >= 0 &&
+            (velocityOf(from, i) - velocityOf(from, j)) * n0 >= 0)
+          continue;
         const Vec3 dr = r1 - r0;
-        const double a = dr * dr;
-        const double b = r0 * dr;
-        // Closest point of the relative segment r0 + s dr, s in [0, 1].
-        const double sClosest = a > 0 ? std::clamp(-b / a, 0., 1.) : 0.;
-        const Vec3 closest = r0 + dr * sClosest;
-        if (closest * closest >= reach2) continue;
-        // First crossing of |r| = reach, from the outside.
-        double s = 0.;
-        if (a > 0) {
-          const double disc = b * b - a * (r0 * r0 - reach2);
-          if (disc >= 0) s = std::clamp((-b - std::sqrt(disc)) / a, 0., 1.);
-        }
-        fraction = std::min(fraction, s);
+        const double l2 = dr * dr;
+        if (!(l2 > 0)) continue;
+        const double length = std::sqrt(l2);
+        const Vec3 direction = dr / length;
+        const double t = r0 * direction;             // where the start lies along the path
+        const Vec3 perp = r0 - direction * t;        // its closest distance from the path
+        const double perp2 = perp * perp;
+        if (perp2 > reach2) continue;                // the straight path misses the contact
+        // First crossing of the contact distance, on the way in.
+        const double first = (-std::sqrt(reach2 - perp2) - t) / length;
+        if (!(first >= 0.) || first >= 1.) continue;  // contact at the very end is accepted
+        fraction = std::min(fraction, first);
         found = true;
       }
     }
     return found;
   }
 
-  // True while any pair is meaningfully overlapped, or touches while still approaching: the resolution
-  // below repeats until this is false (or the caller's n^2 cap stops a pathological pile).
+  // True while any pair is meaningfully overlapped, or touches while still approaching.
   bool needsResolution() const {
     const std::size_t n = m_sys.charges.size();
     const double contact = contactDistance();
     const double slack = contactSlack();
+    const double eps = resolveEpsilon();
     for (std::size_t i = 0; i < n; ++i) {
       for (std::size_t j = i + 1; j < n; ++j) {
         const Vec3 d = m_sys.charges[i].position3() - m_sys.charges[j].position3();
         const double len = d.Length();
-        if (len < contact - slack) return true;
+        if (len < contact - eps) return true;  // overlap: always separated, approaching or not
         if (len <= contact + slack) {
           const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
           if ((m_sys.charges[i].velocity - m_sys.charges[j].velocity) * nrm < 0) return true;
@@ -405,21 +437,52 @@ class Motion {
     return false;
   }
 
-  // Hard balls never overlap, and where they meet they collide elastically and without friction (EMF-11):
-  //  (a) put the two centres exactly 2R apart along the line of centres, each ball moving in inverse
-  //      proportion to its mass, so their centre of mass stays where the integration put it;
-  //  (b) if the pair still approaches, reverse the normal part of its relative velocity. The impulse
-  //      J = -2 vn / (1/m1 + 1/m2) along the line of centres keeps momentum and kinetic energy exactly
-  //      (restitution 1) and leaves the tangential parts alone.
-  // The position correction of (a) is what changes the angular momentum about the origin, and only by
-  // the tiny penetration the step overshot with, which shrinks with the step onto the contact.
-  void resolveContacts() {
+  // The postconditions of resolveContacts(): every pair is at or outside contact (to the resolution
+  // epsilon) and no touching pair is still closing in (to the velocity epsilon).
+  bool contactsResolved() const {
     const std::size_t n = m_sys.charges.size();
-    if (n < 2 || !needsResolution()) return;
     const double contact = contactDistance();
     const double slack = contactSlack();
-    const std::size_t passes = n * n + 1;
-    for (std::size_t pass = 0; pass < passes; ++pass) {
+    const double eps = resolveEpsilon();
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = i + 1; j < n; ++j) {
+        const Vec3 d = m_sys.charges[i].position3() - m_sys.charges[j].position3();
+        const double len = d.Length();
+        if (len < contact - eps) return false;
+        if (len <= contact + slack) {
+          const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
+          const double vn = (m_sys.charges[i].velocity - m_sys.charges[j].velocity) * nrm;
+          const double scale = 1. + m_sys.charges[i].velocity.Length() + m_sys.charges[j].velocity.Length();
+          if (vn < -kResolveVelocity * scale) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Hard balls never overlap, and where they meet they collide elastically and without friction
+  // (EMF-11):
+  //  (a) always put an overlapped pair back to exactly 2R along the line of centres, each ball moving in
+  //      inverse proportion to its mass, so their centre of mass stays where the integration put it;
+  //  (b) if the pair approaches, either
+  //      - a genuine impact: reverse the normal part of the relative velocity. The impulse
+  //        J = -2 vn / (1/m1 + 1/m2) along the line of centres keeps momentum and kinetic energy
+  //        exactly (restitution 1) and leaves the tangential parts alone;
+  //      - a sustained contact (already touching before the step and not closing in then): remove the
+  //        normal relative velocity instead of reversing it. The electric force keeps pressing the pair
+  //        together; holding the centres at 2R turns that force into the contact force. The step moved
+  //        them in by O(h^2), gaining the matching kinetic energy; moving them back and zeroing the
+  //        velocity returns the same energy, leaving only O(h^3) per step, so a resting pair does not
+  //        leak its energy away over a run.
+  // Returns false when the postconditions could not be established; the caller then leaves the state
+  // where it was instead of committing a half-resolved contact.
+  bool resolveContacts(const MotionVec* before) {
+    const std::size_t n = m_sys.charges.size();
+    if (n < 2 || !needsResolution()) return true;
+    const double contact = contactDistance();
+    const double slack = contactSlack();
+    std::vector<char> bounced(n, 0);  // balls that received a genuine elastic impulse in this resolution
+    for (std::size_t pass = 0; pass < kResolverPasses; ++pass) {
       for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = i + 1; j < n; ++j) {
           Charge& a = m_sys.charges[i];
@@ -429,7 +492,7 @@ class Motion {
           if (len > contact + slack) continue;
           const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
           const double wa = m_invMass[i], wb = m_invMass[j];
-          if (len < contact) {
+          if (len < contact) {  // separation is independent of whether the pair is approaching
             const double gap = contact - len;
             const double share = wa / (wa + wb);
             const Vec3 pa = a.position3() + nrm * (gap * share);
@@ -441,19 +504,37 @@ class Motion {
           }
           const double vn = (a.velocity - b.velocity) * nrm;
           if (vn < 0) {
-            const double impulse = -2. * vn / (wa + wb);
-            a.velocity += nrm * (impulse * wa);
-            b.velocity -= nrm * (impulse * wb);
+            const bool resting = before && !bounced[i] && !bounced[j] && touchingBefore(*before, i, j);
+            if (resting) {
+              const double share = wa / (wa + wb);
+              a.velocity -= nrm * (vn * share);
+              b.velocity += nrm * (vn * (1. - share));
+            } else {
+              const double impulse = -2. * vn / (wa + wb);
+              a.velocity += nrm * (impulse * wa);
+              b.velocity -= nrm * (impulse * wb);
+              bounced[i] = bounced[j] = 1;
+            }
           }
         }
       }
-      if (!needsResolution()) break;
+      if (contactsResolved()) return true;
     }
+    return contactsResolved();
   }
 
   bool stepUpTo(double limit) {
     const bool bounce = m_set.contact == ContactRule::Bounce;
-    if (bounce) resolveContacts();  // a pair that already touches (an initial state) meets before the step
+    if (bounce) {
+      // A pair that already touches (an initial state, or one left by a previous step) meets or is held
+      // before the step. A resolver that cannot settle it must not leave a half-resolved state behind.
+      const MotionVec before = pack();
+      if (needsResolution() && !resolveContacts(nullptr)) {
+        unpack(before);
+        m_unresolved = true;
+        return false;
+      }
+    }
     const MotionVec y = pack();
     double cap = std::numeric_limits<double>::infinity();
     double taken = 0;
@@ -461,20 +542,34 @@ class Motion {
     for (std::size_t attempt = 0;; ++attempt) {
       const double room = std::min(limit, cap);
       next = withSolverFor<MotionVec>(m_set.method, [&](auto& solver) { return stepWith(solver, y, room, taken); });
-      if (!(taken > 0)) return false;
+      if (!(taken > 0)) {
+        m_unresolved = true;
+        return false;
+      }
       if (!bounce) break;
       double fraction = 1.;
-      if (!contactInStep(y, next, fraction)) break;  // no pair comes within contact during this step
-      if (attempt + 1 >= kContactAttempts) break;    // stop shrinking; the resolution below still separates
+      if (!contactInStep(y, next, fraction)) break;  // no pair enters a contact during this step
+      if (attempt + 1 >= kContactAttempts) {
+        // No step small enough to be certified contact-free was found. Never step through a pair:
+        // report the failure and leave the state where it was.
+        m_unresolved = true;
+        return false;
+      }
       // Land on the contact instead of stepping through it, so the collision happens where the potential
       // is continuous and the bounce itself keeps the energy exactly.
-      cap = std::min(cap, std::max(fraction, 1e-9) * taken);
+      double smaller = std::min(cap, std::max(fraction, 1e-9) * taken);
+      if (!(smaller < cap)) smaller = 0.5 * cap;  // the estimate made no progress; halve
+      cap = smaller;
     }
     unpack(next);
+    if (bounce && !resolveContacts(&y)) {
+      unpack(y);  // no half-resolved state is committed
+      m_unresolved = true;
+      return false;
+    }
     m_time += taken;
     m_last = taken;
     ++m_steps;
-    if (bounce) resolveContacts();  // the step lands on (or a hair inside) the contact
     return true;
   }
 

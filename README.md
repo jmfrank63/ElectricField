@@ -189,7 +189,8 @@ classical mechanics and nothing else: no radiation, no magnetic force and no spe
 - Moving charges are never points. They are uniformly charged balls of radius R, and a configuration
   without a ball radius is moved with the minimal radius 1. Two balls that meet bounce elastically by
   default: they are hard and never overlap, the normal part of their relative velocity reverses and the
-  tangential part continues, so momentum and kinetic energy are kept. Setting
+  tangential part continues, so momentum and kinetic energy are kept. A pair the electric force presses
+  together rests at contact instead of rattling. Setting
   `MotionSettings::contact = ContactRule::PassThrough` keeps the older behaviour, where the finite
   overlap force lets the balls pass through each other. Rigid shapes and the equipotential-surface model
   do not move yet.

@@ -988,6 +988,123 @@ TEST_CASE("motion: the gate outcome is coordinate independent") {
   CHECK(v0x[0] == doctest::Approx(v0x[1]).epsilon(1e-6));
 }
 
+TEST_CASE("motion: a shortened step does not widen the endpoint tolerance for other pairs") {
+  // Pair (a,b) contacts at t=1.015625; pair (c,d) at t=1 shortens the step. (a,b) must stay free.
+  const double B = 1e14;
+  const auto run = [&](bool reorder) {
+    ChargeSystem s;
+    s.radius = 1;
+    const auto pa = body(0, Vec3(B - 1.5, 0, 0), Vec3(1, 0, 0));
+    const auto pb = body(0, Vec3(B + 1.515625, 0, 0), Vec3());
+    const auto pc = body(0, Vec3(B - 2, 20, 0), Vec3(1, 0, 0));
+    const auto pd = body(0, Vec3(B + 2, 20, 0), Vec3(-1, 0, 0));
+    if (!reorder) {
+      s.charges = {pa, pb, pc, pd};
+    } else {
+      s.charges = {pc, pd, pa, pb};
+    }
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 2.;
+    set.maxStep = 2.;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    std::array<double, 4> v{};
+    for (std::size_t k = 0; k < 4; ++k) v[k] = m.system().charges[k].velocity.X;
+    const std::size_t ia = reorder ? 2 : 0, ib = reorder ? 3 : 1;
+    const std::size_t ic = reorder ? 0 : 2, id = reorder ? 1 : 3;
+    const double sepFree = (m.system().charges[ia].position3() - m.system().charges[ib].position3()).Length();
+    const double sepHit = (m.system().charges[ic].position3() - m.system().charges[id].position3()).Length();
+    return std::array<double, 7>{m.time(), v[0], v[1], v[2], v[3], sepFree, sepHit};
+  };
+  for (const bool reorder : {false, true}) {
+    CAPTURE(reorder);
+    const auto r = run(reorder);
+    MESSAGE("four-body reorder " << reorder << ": t " << r[0] << ", v " << r[1] << ", " << r[2] << ", " << r[3]
+                                 << ", " << r[4]);
+    const std::size_t a = reorder ? 2 : 0;
+    const std::size_t b = reorder ? 3 : 1;
+    const std::size_t c = reorder ? 0 : 2;
+    const std::size_t d = reorder ? 1 : 3;
+    CHECK(r[0] == doctest::Approx(1.).epsilon(1e-9));
+    CHECK(r[a + 1] == 1.);  // free pair
+    CHECK(r[b + 1] == 0.);
+    CHECK(r[c + 1] == -1.);  // shortening pair bounced
+    CHECK(r[d + 1] == 1.);
+    CHECK(r[5] == doctest::Approx(2.015625).epsilon(1e-9));  // free pair at the shortened endpoint
+    CHECK(r[6] == doctest::Approx(2.).epsilon(1e-9));
+  }
+}
+
+TEST_CASE("motion: a representable sub-ulp-sized step is integrated, not discarded") {
+  {
+    ChargeSystem s;
+    s.charges.push_back(body(0, Vec3(0, 0, 0), Vec3(1, 0, 0)));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 1e-16;
+    set.maxStep = 1e-16;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    MESSAGE("tiny vx=1: t " << m.time() << ", x " << m.system().charges[0].position.X);
+    CHECK(m.time() == doctest::Approx(1e-16).epsilon(1e-12));
+    CHECK(m.system().charges[0].position.X == doctest::Approx(1e-16).epsilon(1e-12));
+  }
+  {
+    ChargeSystem s;
+    s.charges.push_back(body(0, Vec3(0, 0, 0), Vec3(1e16, 0, 0)));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 1e-16;
+    set.maxStep = 1e-16;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    MESSAGE("tiny vx=1e16: t " << m.time() << ", x " << m.system().charges[0].position.X);
+    CHECK(m.system().charges[0].position.X == doctest::Approx(1.).epsilon(1e-12));
+  }
+  {
+    // A contact pair with a ~4e-16 accepted step must evolve or report Unresolved, never advance silently.
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(-1.0000001, 0, 0), Vec3(1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(1.0000001, 0, 0), Vec3(-1, 0, 0)));
+    MotionSettings set;
+    set.method = Method::RK4;
+    set.step = 4e-16;
+    set.maxStep = 4e-16;
+    Motion m(s, set);
+    const bool ok = m.step();
+    const bool honest = ok || m.unresolved();
+    MESSAGE("tiny contact: ok " << ok << ", t " << m.time() << ", x " << m.system().charges[0].position.X);
+    CHECK(honest);
+    if (ok) CHECK(m.system().charges[0].position.X != -1.0000001);
+  }
+}
+
+TEST_CASE("motion: simultaneous contacts at the step end both bounce") {
+  const double B = 0.;
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(B - 2, 0, 0), Vec3(1, 0, 0)));
+  s.charges.push_back(body(0, Vec3(B + 2, 0, 0), Vec3(-1, 0, 0)));
+  s.charges.push_back(body(0, Vec3(B - 2, 10, 0), Vec3(1, 0, 0)));
+  s.charges.push_back(body(0, Vec3(B + 2, 10, 0), Vec3(-1, 0, 0)));
+  MotionSettings set;
+  set.method = Method::RK4;
+  set.step = 2.;
+  set.maxStep = 2.;
+  Motion m(s, set);
+  REQUIRE(m.step());
+  MESSAGE("simultaneous: t " << m.time() << ", v " << m.system().charges[0].velocity.X << ", "
+                             << m.system().charges[1].velocity.X << ", " << m.system().charges[2].velocity.X << ", "
+                             << m.system().charges[3].velocity.X);
+  CHECK(m.time() == doctest::Approx(1.).epsilon(1e-9));
+  CHECK(m.system().charges[0].velocity.X == -1.);
+  CHECK(m.system().charges[1].velocity.X == 1.);
+  CHECK(m.system().charges[2].velocity.X == -1.);
+  CHECK(m.system().charges[3].velocity.X == 1.);
+}
+
 TEST_CASE("motion: a glancing collision far from the origin is detected on the physical sphere") {
   // The impact parameter is 1.99 against the physical contact radius 2: the collision is real even
   // though it is shallower than the coordinate rounding at 1e12. Detection must not shrink the sphere.

@@ -802,9 +802,9 @@ TEST_CASE("motion: translated balls that are not touching are not bounced") {
 }
 
 TEST_CASE("motion: the 1e-7 separating contact turns and returns through a resolved impact") {
-  // The excursion here (4e-14) is only just above the coordinate resolution. It must turn and return to
-  // contact with a legitimate resolved impact (the long-run continuation of a rapid sub-resolution bounce
-  // is the same pre-existing cost as the 1e-6/5e-6 cases).
+  // The excursion here (4e-14) is only just above the coordinate resolution. It must turn and then
+  // actually reverse its normal velocity at contact - a gap threshold alone would pass without any
+  // impact ever happening.
   ChargeSystem s;
   s.radius = 1;
   s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3(-1e-7, 0, 0)));
@@ -815,23 +815,64 @@ TEST_CASE("motion: the 1e-7 separating contact turns and returns through a resol
   set.maxStep = 0.02;
   Motion m(s, set);
   const double energy0 = totals(m.system()).energy();
-  bool turned = false, returned = false;
+  bool turned = false, approached = false, reversed = false;
   double previousGap = 0, maxGap = 0, worstEnergy = 0;
-  for (int k = 0; k < 20000 && !returned; ++k) {
+  for (int k = 0; k < 20000 && !reversed; ++k) {
     REQUIRE(m.step());
     const double gap = distance(m.system(), 0, 1) - 2.;
+    const double vrel = m.system().charges[0].velocity.X - m.system().charges[1].velocity.X;
     maxGap = std::max(maxGap, gap);
     worstEnergy = std::max(worstEnergy, std::abs(totals(m.system()).energy() - energy0));
     if (gap > 0. && gap < previousGap) turned = true;
-    if (turned && gap <= 1e-12) returned = true;
+    if (turned && vrel > 0.) approached = true;
+    if (approached && vrel < 0.) reversed = true;
     previousGap = gap;
   }
-  MESSAGE("1e-7 turn/return: " << m.steps() << " steps, turned " << turned << ", returned " << returned << ", max gap "
-                               << maxGap << ", energy error " << worstEnergy);
+  MESSAGE("1e-7 turn/return: " << m.steps() << " steps, turned " << turned << ", approached " << approached
+                               << ", reversed " << reversed << ", max gap " << maxGap << ", energy error "
+                               << worstEnergy);
   CHECK(turned);
-  CHECK(returned);
+  CHECK(approached);
+  CHECK(reversed);
   CHECK(m.steps() < 20000);
   CHECK(worstEnergy < 1e-12);
+}
+
+TEST_CASE("motion: a contact certifiably after the step is free motion, not a masked bounce") {
+  // The step ends before contact (2.002 at 1e12, 3 at 1e14). The entry fraction is certifiably beyond the
+  // step end, so the mask must not authorize an impulse; the next step resolves the contact properly.
+  struct Case {
+    double base;
+    double stepLength;
+    double separation;
+  };
+  const Case cases[] = {{1e12, 3.999, 2.002}, {1e14, 3.5, 3.0}};
+  for (const Case& c : cases) {
+    CAPTURE(c.base);
+    CAPTURE(c.stepLength);
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(c.base - 5, 0, 0), Vec3(1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(c.base + 5, 0, 0), Vec3(-1, 0, 0)));
+    MotionSettings set;
+    set.step = c.stepLength;
+    set.maxStep = c.stepLength;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    MESSAGE("free step at " << c.base << ": t " << m.time() << ", separation " << distance(m.system(), 0, 1)
+                            << ", velocities " << m.system().charges[0].velocity.X << ", "
+                            << m.system().charges[1].velocity.X);
+    CHECK(m.system().charges[0].velocity.X == 1.);
+    CHECK(m.system().charges[1].velocity.X == -1.);
+    CHECK(distance(m.system(), 0, 1) == doctest::Approx(c.separation).epsilon(1e-4));
+    bool bounced = false;
+    for (int k = 0; k < 100 && !bounced; ++k) {
+      REQUIRE(m.step());
+      bounced = m.system().charges[0].velocity.X < 0.;
+    }
+    MESSAGE("  then contacted at t " << m.time() << ", bounced " << bounced);
+    CHECK(bounced);
+  }
 }
 
 TEST_CASE("motion: a glancing collision far from the origin is detected on the physical sphere") {

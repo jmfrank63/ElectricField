@@ -719,7 +719,7 @@ TEST_CASE("motion: a resolvable separating excursion is not absorbed at its turn
   // Outward at 1e-6 (and 5e-6) each, the pair climbs a real gap above contact (4v^2), turns around and
   // comes back. Near the turning point the remaining velocity is tiny, but the gap already reached is
   // resolvable: the pair must not be classified as resting and captured there.
-  const double speeds[] = {1e-6, 5e-6};
+  const double speeds[] = {1e-7, 1e-6, 5e-6};
   for (const double v : speeds) {
     CAPTURE(v);
     ChargeSystem s;
@@ -751,6 +751,77 @@ TEST_CASE("motion: a resolvable separating excursion is not absorbed at its turn
     CHECK(maxGap > 2. * v * v);  // the resolvable excursion (about 4 v^2) is really there
     CHECK(worstEnergy < 1e-14);
   }
+}
+
+TEST_CASE("motion: a near-end closest-approach tie is reported, never tunnelled") {
+  // The step ends just after contact, but dr rounds to exactly 2, so both the entry fraction and the
+  // closest-approach fraction round to 1. An outside endpoint must not certify "no contact" there.
+  ChargeSystem s;
+  s.radius = 1e-20;
+  s.charges.push_back(body(0, Vec3(-1, 0, 0), Vec3(std::nextafter(1., 2.), 0, 0)));
+  s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3(-1, 0, 0)));
+  MotionSettings set;
+  set.step = 1.;
+  set.maxStep = 1.;
+  Motion m(s, set);
+  const bool stepped = m.step();
+  MESSAGE("tie: stepped " << stepped << ", unresolved " << m.unresolved() << ", time " << m.time() << ", x = "
+                          << m.system().charges[0].position.X << ", " << m.system().charges[1].position.X);
+  CHECK_FALSE(stepped);
+  CHECK(m.unresolved());
+  CHECK(m.time() == 0.);
+  CHECK(m.system().charges[0].position.X == -1.);
+  CHECK(m.system().charges[1].position.X == 1.);
+  CHECK(m.system().charges[0].velocity.X == std::nextafter(1., 2.));
+  CHECK(m.system().charges[1].velocity.X == -1.);
+}
+
+TEST_CASE("motion: translated balls that are not touching are not bounced") {
+  // Two ordinary balls 10 apart, translated far from the origin and approaching: one step must close to
+  // 8 with unchanged velocities. The coordinate rounding there is far above the contact distance, but it
+  // belongs only to representability, never to an impulse decision.
+  const double bases[] = {1e15, 1e12};
+  for (const double base : bases) {
+    CAPTURE(base);
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(base - 5, 0, 0), Vec3(1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(base + 5, 0, 0), Vec3(-1, 0, 0)));
+    MotionSettings set;
+    set.step = 1.;
+    set.maxStep = 1.;
+    Motion m(s, set);
+    REQUIRE(m.step());
+    MESSAGE("translated approach " << base << ": distance " << distance(m.system(), 0, 1) << ", velocities "
+                                   << m.system().charges[0].velocity.X << ", " << m.system().charges[1].velocity.X);
+    CHECK(m.time() == 1.);
+    CHECK(distance(m.system(), 0, 1) == doctest::Approx(8.).epsilon(1e-12));
+    CHECK(m.system().charges[0].velocity.X == 1.);
+    CHECK(m.system().charges[1].velocity.X == -1.);
+  }
+}
+
+TEST_CASE("motion: the 1e-7 separating contact reaches its target without thrashing") {
+  // The excursion here (4e-14) is only just above the coordinate resolution. It must turn and return
+  // through bounded, legitimate contact handling - not micro-bounce for 100,000 steps.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3(-1e-7, 0, 0)));
+  s.charges.push_back(body(-1, Vec3(1, 0, 0), Vec3(1e-7, 0, 0)));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.step = 0.02;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const double energy0 = totals(m.system()).energy();
+  const MotionStop stop = m.advance(0.02, 100000);
+  MESSAGE("advance 1e-7: stop " << static_cast<int>(stop) << ", unresolved " << m.unresolved() << ", steps "
+                                << m.steps() << ", t " << m.time() << ", energy error "
+                                << (totals(m.system()).energy() - energy0));
+  CHECK(stop == MotionStop::Reached);
+  CHECK_FALSE(m.unresolved());
+  CHECK(m.steps() < 1000);
+  CHECK(std::abs(totals(m.system()).energy() - energy0) < 1e-12);
 }
 
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {

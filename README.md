@@ -186,9 +186,13 @@ The core can move charges forward in time under their mutual electric forces (`e
 classical mechanics and nothing else: no radiation, no magnetic force and no speed limit.
 
 - Every charge has a **mass** (in electron masses, default 1) and a **velocity** in space (default 0).
-- Moving charges are never points. They are uniformly charged balls and pass through each other with the
-  overlap force, which is finite everywhere. A configuration without a ball radius is moved with the
-  minimal radius 1. Rigid shapes and the equipotential-surface model do not move yet.
+- Moving charges are never points. They are uniformly charged balls of radius R, and a configuration
+  without a ball radius is moved with the minimal radius 1. Two balls that meet bounce elastically by
+  default: they are hard and never overlap, the normal part of their relative velocity reverses and the
+  tangential part continues, so momentum and kinetic energy are kept. Setting
+  `MotionSettings::contact = ContactRule::PassThrough` keeps the older behaviour, where the finite
+  overlap force lets the balls pass through each other. Rigid shapes and the equipotential-surface model
+  do not move yet.
 - Any of the 11 Runge-Kutta methods does the stepping. The adaptive ones shorten the step when charges
   come close. Their tolerance is measured against the smallest distance between two charges and against
   their typical speed, so it means the same in any units.
@@ -201,8 +205,8 @@ time, speed and force follow. Two elementary charges 100 pm apart have an energy
 
 `tests/test_motion.cpp` and `tests/test_units.cpp` check this. Two opposite charges circle each other
 for 1,000 turns, come back to within 0.0001 of the start point after every turn and keep their energy to
-2 parts in 100 million; three balls passing through each other keep energy, momentum and angular
-momentum.
+2 parts in 100 million; two balls that meet bounce with their energy kept, and three balls that pass
+through each other (the comparison setting) keep energy, momentum and angular momentum.
 
 ## Building
 

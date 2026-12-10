@@ -1,13 +1,16 @@
 #pragma once
-// Motion of the charges of a system under their mutual electric forces (tracker EMF-10). Classical
-// mechanics and nothing else: for every charge  dx/dt = v  and  m dv/dt = F,  with F from ef/forces.hpp.
-// No radiation, no magnetic force, no speed limit. Core units throughout (ef/units.hpp).
+// Motion of the charges of a system under their mutual electric forces (trackers EMF-10, EMF-11).
+// Classical mechanics and nothing else: for every charge  dx/dt = v  and  m dv/dt = F,  with F from
+// ef/forces.hpp. No radiation, no magnetic force, no speed limit. Core units throughout (ef/units.hpp).
 //
 // The 11 Runge-Kutta methods of the field-line tracer (ef/rk.hpp) do the stepping. They integrate one
 // value type; here that value is the whole state, 6 numbers per charge (MotionVec).
 //
-// What moves today: uniformly charged balls (ChargeModel::Uniform), each on its own. Balls pass through
-// each other with the overlap force. Moving charges are never points (see kMinMotionRadius). Not yet:
+// What moves today: uniformly charged balls (ChargeModel::Uniform), each on its own. Moving charges are
+// never points (see kMinMotionRadius). Since EMF-11 two balls that meet bounce elastically and by default
+// (ContactRule::Bounce): they are hard, never overlap, and the frictionless collision along the line of
+// centres keeps momentum and kinetic energy. Setting contact = ContactRule::PassThrough keeps the older
+// behaviour, where the balls pass through each other with the overlap force, for comparison. Not yet:
 // rigid groups (Charge::group) and the equipotential-surface model, where a force acts on a body as a
 // whole. Motion refuses such systems.
 #include <algorithm>
@@ -76,6 +79,14 @@ inline double magnitude(const MotionVec& a) {
 // radius, the agreed minimal size of a charge. Between balls the force is finite everywhere.
 inline constexpr double kMinMotionRadius = 1.;
 
+// What two balls do when their centres come within 2R of each other (R = the system's ball radius).
+//  Bounce:      hard balls meet elastically (EMF-11, the default). The normal part of the relative
+//               velocity reverses as in a frictionless 1-D collision, the tangential part continues;
+//               the balls never overlap. This is what makes a pair of balls stay separate.
+//  PassThrough: the older behaviour (EMF-10): the overlap force is finite, so the balls pass through
+//               each other. Kept as a per-configuration setting for comparison.
+enum class ContactRule { Bounce, PassThrough };
+
 struct MotionSettings {
   Method method = Method::AdaptiveCashKarp;
   // Fixed-step methods: the time step. Adaptive methods: the first step tried.
@@ -86,6 +97,9 @@ struct MotionSettings {
   // Adaptive methods: limits of the step; 0 = none.
   double minStep = 0;
   double maxStep = 0;
+  // What happens where two balls meet. Bounce is the decided default (EMF-11): hard balls, elastic,
+  // frictionless. PassThrough reproduces the old overlap-force behaviour for comparison.
+  ContactRule contact = ContactRule::Bounce;
 };
 
 // The quantities that motion under internal forces must keep constant, and the two that it trades.
@@ -273,8 +287,8 @@ class Motion {
 
   // Fixed step.
   template <unsigned Stages>
-  MotionVec stepWith(rk::RungeKutta<MotionVec, Stages>& solver, const MotionVec& y, double limit, double& taken) {
-    taken = std::min(m_set.step, limit);
+  MotionVec stepWith(rk::RungeKutta<MotionVec, Stages>& solver, const MotionVec& y, double room, double& taken) {
+    taken = std::min(m_set.step, room);
     return solver.SolveStepFixed([this](double, const MotionVec& at) { return derivative(at); }, y, m_time, taken);
   }
 
@@ -282,14 +296,14 @@ class Motion {
   // repeated smaller until it is within the tolerance. (Chosen over the fixed-step overload for the
   // adaptive solvers because their class is the nearer base.)
   template <unsigned Stages, unsigned Order>
-  MotionVec stepWith(rk::AdaptiveRungeKutta<MotionVec, Stages, Order>& solver, const MotionVec& y, double limit, double& taken) {
+  MotionVec stepWith(rk::AdaptiveRungeKutta<MotionVec, Stages, Order>& solver, const MotionVec& y, double room, double& taken) {
     const Scales sc = scales(y);
     const double exponent = 1. / info(m_set.method).order;
     // ef/rk.hpp keeps Dormand-Prince's second weight row as the error weights themselves (see the note
     // there), so for that method the "low" solution minus the start is the error.
     const bool lowIsError = m_set.method == Method::AdaptiveDormandPrince;
-    const bool limited = limit < m_h;
-    double h = std::min(m_h, limit);
+    const bool limited = room < m_h;
+    double h = std::min(m_h, room);
     bool repeated = false;
     for (;;) {
       MotionVec high, low;
@@ -319,15 +333,148 @@ class Motion {
     }
   }
 
+  // --- Contact (EMF-11) -----------------------------------------------------------------------------
+  // A pair counts as touching slightly before the mathematical 2R: a step is found to reach contact by
+  // its two ends, so it can land a hair inside. The margin bounds what putting the balls back to 2R
+  // costs; the potential and force join Coulomb smoothly at 2R, so this costs a fraction of the energy.
+  static constexpr double kContactSlack = 1e-10;  // of the ball radius
+  // Shrinking the step onto a contact needs two or three tries. This cap only keeps a pathological
+  // pile of balls from hanging the run; an overlap that survives it is put back to 2R as it is.
+  static constexpr std::size_t kContactAttempts = 64;
+
+  double contactDistance() const { return 2. * m_sys.radius; }
+  double contactSlack() const { return kContactSlack * m_sys.radius; }
+
+  static Vec3 positionOf(const MotionVec& y, std::size_t i) {
+    const double* p = &y.v[kPerCharge * i];
+    return Vec3(p[0], p[1], p[2]);
+  }
+
+  // The earliest moment in a step at which a pair comes closer than contact, as a fraction of the step.
+  // The relative path between the step's two ends is taken as straight, which is what the solvers' step
+  // size keeps it; the step is shortened to that fraction and tested again. This finds the contact even
+  // when a single large step would jump straight through a pair.
+  bool contactInStep(const MotionVec& from, const MotionVec& to, double& fraction) const {
+    const std::size_t n = m_sys.charges.size();
+    fraction = 1.;
+    if (n < 2) return false;
+    const double reach = contactDistance() - contactSlack();
+    const double reach2 = reach * reach;
+    bool found = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = i + 1; j < n; ++j) {
+        const Vec3 r0 = positionOf(from, i) - positionOf(from, j);
+        const Vec3 r1 = positionOf(to, i) - positionOf(to, j);
+        const Vec3 dr = r1 - r0;
+        const double a = dr * dr;
+        const double b = r0 * dr;
+        // Closest point of the relative segment r0 + s dr, s in [0, 1].
+        const double sClosest = a > 0 ? std::clamp(-b / a, 0., 1.) : 0.;
+        const Vec3 closest = r0 + dr * sClosest;
+        if (closest * closest >= reach2) continue;
+        // First crossing of |r| = reach, from the outside.
+        double s = 0.;
+        if (a > 0) {
+          const double disc = b * b - a * (r0 * r0 - reach2);
+          if (disc >= 0) s = std::clamp((-b - std::sqrt(disc)) / a, 0., 1.);
+        }
+        fraction = std::min(fraction, s);
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  // True while any pair is meaningfully overlapped, or touches while still approaching: the resolution
+  // below repeats until this is false (or the caller's n^2 cap stops a pathological pile).
+  bool needsResolution() const {
+    const std::size_t n = m_sys.charges.size();
+    const double contact = contactDistance();
+    const double slack = contactSlack();
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = i + 1; j < n; ++j) {
+        const Vec3 d = m_sys.charges[i].position3() - m_sys.charges[j].position3();
+        const double len = d.Length();
+        if (len < contact - slack) return true;
+        if (len <= contact + slack) {
+          const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
+          if ((m_sys.charges[i].velocity - m_sys.charges[j].velocity) * nrm < 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Hard balls never overlap, and where they meet they collide elastically and without friction (EMF-11):
+  //  (a) put the two centres exactly 2R apart along the line of centres, each ball moving in inverse
+  //      proportion to its mass, so their centre of mass stays where the integration put it;
+  //  (b) if the pair still approaches, reverse the normal part of its relative velocity. The impulse
+  //      J = -2 vn / (1/m1 + 1/m2) along the line of centres keeps momentum and kinetic energy exactly
+  //      (restitution 1) and leaves the tangential parts alone.
+  // The position correction of (a) is what changes the angular momentum about the origin, and only by
+  // the tiny penetration the step overshot with, which shrinks with the step onto the contact.
+  void resolveContacts() {
+    const std::size_t n = m_sys.charges.size();
+    if (n < 2 || !needsResolution()) return;
+    const double contact = contactDistance();
+    const double slack = contactSlack();
+    const std::size_t passes = n * n + 1;
+    for (std::size_t pass = 0; pass < passes; ++pass) {
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = i + 1; j < n; ++j) {
+          Charge& a = m_sys.charges[i];
+          Charge& b = m_sys.charges[j];
+          const Vec3 d = a.position3() - b.position3();
+          const double len = d.Length();
+          if (len > contact + slack) continue;
+          const Vec3 nrm = len > 0 ? d / len : Vec3(1, 0, 0);
+          const double wa = m_invMass[i], wb = m_invMass[j];
+          if (len < contact) {
+            const double gap = contact - len;
+            const double share = wa / (wa + wb);
+            const Vec3 pa = a.position3() + nrm * (gap * share);
+            a.position = Vec2(pa.X, pa.Y);
+            a.z = pa.Z;
+            const Vec3 pb = b.position3() - nrm * (gap * (1. - share));
+            b.position = Vec2(pb.X, pb.Y);
+            b.z = pb.Z;
+          }
+          const double vn = (a.velocity - b.velocity) * nrm;
+          if (vn < 0) {
+            const double impulse = -2. * vn / (wa + wb);
+            a.velocity += nrm * (impulse * wa);
+            b.velocity -= nrm * (impulse * wb);
+          }
+        }
+      }
+      if (!needsResolution()) break;
+    }
+  }
+
   bool stepUpTo(double limit) {
+    const bool bounce = m_set.contact == ContactRule::Bounce;
+    if (bounce) resolveContacts();  // a pair that already touches (an initial state) meets before the step
     const MotionVec y = pack();
+    double cap = std::numeric_limits<double>::infinity();
     double taken = 0;
-    const MotionVec next = withSolverFor<MotionVec>(m_set.method, [&](auto& solver) { return stepWith(solver, y, limit, taken); });
-    if (!(taken > 0)) return false;
+    MotionVec next;
+    for (std::size_t attempt = 0;; ++attempt) {
+      const double room = std::min(limit, cap);
+      next = withSolverFor<MotionVec>(m_set.method, [&](auto& solver) { return stepWith(solver, y, room, taken); });
+      if (!(taken > 0)) return false;
+      if (!bounce) break;
+      double fraction = 1.;
+      if (!contactInStep(y, next, fraction)) break;  // no pair comes within contact during this step
+      if (attempt + 1 >= kContactAttempts) break;    // stop shrinking; the resolution below still separates
+      // Land on the contact instead of stepping through it, so the collision happens where the potential
+      // is continuous and the bounce itself keeps the energy exactly.
+      cap = std::min(cap, std::max(fraction, 1e-9) * taken);
+    }
     unpack(next);
     m_time += taken;
     m_last = taken;
     ++m_steps;
+    if (bounce) resolveContacts();  // the step lands on (or a hair inside) the contact
     return true;
   }
 

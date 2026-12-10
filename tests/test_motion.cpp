@@ -2,6 +2,7 @@
 #include "doctest/doctest.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -42,6 +43,43 @@ ChargeSystem circlingPair() {
 
 double distance(const ChargeSystem& s, std::size_t i, std::size_t j) {
   return (s.charges[i].position3() - s.charges[j].position3()).Length();
+}
+
+// Step until the pair's normal relative velocity turns from approaching to separating: the step in which
+// the two balls met. Reports the velocities on either side of that step and the normal of the contact.
+struct Bounce {
+  bool found = false;
+  Vec3 normal;
+  Vec3 before[2];
+  Vec3 after[2];
+};
+
+Bounce stepToBounce(Motion& m, std::size_t maxSteps = 100000) {
+  Bounce b;
+  for (std::size_t i = 0; i < maxSteps; ++i) {
+    const Vec3 x0 = m.system().charges[0].position3();
+    const Vec3 x1 = m.system().charges[1].position3();
+    if (x0 == x1) return b;
+    const Vec3 n = (x0 - x1).Normalize();
+    const Vec3 before[2] = {m.system().charges[0].velocity, m.system().charges[1].velocity};
+    if ((before[0] - before[1]) * n >= 0) return b;  // not approaching
+    if (!m.step()) return b;
+    const Vec3 y0 = m.system().charges[0].position3();
+    const Vec3 y1 = m.system().charges[1].position3();
+    if (y0 == y1) return b;
+    const Vec3 after[2] = {m.system().charges[0].velocity, m.system().charges[1].velocity};
+    const Vec3 nAfter = (y0 - y1).Normalize();
+    if ((after[0] - after[1]) * nAfter > 0) {
+      b.found = true;
+      b.normal = nAfter;
+      b.before[0] = before[0];
+      b.before[1] = before[1];
+      b.after[0] = after[0];
+      b.after[1] = after[1];
+      return b;
+    }
+  }
+  return b;
 }
 }  // namespace
 
@@ -131,6 +169,7 @@ TEST_CASE("motion: energy, momentum and angular momentum stay constant for three
   s.charges.push_back(body(+1, Vec3(0, 1.5, -0.4), Vec3(0, -0.2, 0), 3));
   MotionSettings set;
   set.tolerance = 1e-10;
+  set.contact = ContactRule::PassThrough;  // the overlap force lets them through (the older behaviour)
   Motion m(s, set);
   const MotionTotals start = totals(m.system());
 
@@ -185,9 +224,197 @@ TEST_CASE("motion: the step shrinks when two charges come close") {
   CHECK(std::abs(totals(m.system()).energy() - energy) < 1e-7);
 }
 
+TEST_CASE("motion: balls bounce elastically, head-on equal masses exchange their velocities") {
+  CHECK(MotionSettings{}.contact == ContactRule::Bounce);  // the decided default (EMF-11)
+  for (const MethodInfo& mi : kMethods) {
+    CAPTURE(mi.name);
+    // No charge: the smooth force is off, so the exchange at the contact can be checked without the
+    // impulse the electric field adds over the step. The charged case is the attracting pair below.
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(0, Vec3(-4, 0, 0), Vec3(1, 0, 0)));
+    s.charges.push_back(body(0, Vec3(4, 0, 0), Vec3(-1, 0, 0)));
+    MotionSettings set;
+    set.method = mi.method;
+    set.step = 0.02;
+    set.tolerance = 1e-8;
+    set.maxStep = 0.05;
+    Motion m(s, set);
+    const MotionTotals start = totals(m.system());
+
+    const Bounce b = stepToBounce(m);
+    REQUIRE(b.found);
+    // Head-on and equal masses: the normal velocities are exchanged, everything else stays.
+    CHECK(b.after[0].X == doctest::Approx(b.before[1].X).epsilon(1e-12));
+    CHECK(b.after[1].X == doctest::Approx(b.before[0].X).epsilon(1e-12));
+    CHECK(b.after[0].Y == 0.);
+    CHECK(b.after[1].Z == 0.);
+    CHECK(distance(m.system(), 0, 1) >= 2. - 1e-8);  // hard balls, never closer than contact
+    const MotionTotals end = totals(m.system());
+    CHECK((end.momentum - start.momentum).Length() < 1e-12);
+    CHECK(std::abs(end.energy() - start.energy()) < 1e-12);
+  }
+}
+
+TEST_CASE("motion: unequal masses follow the 1-D elastic collision formulas") {
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-4, 0, 0), Vec3(1, 0, 0), 1));
+  s.charges.push_back(body(0, Vec3(4, 0, 0), Vec3(-1, 0, 0), 3));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.maxStep = 0.05;
+  Motion m(s, set);
+  const MotionTotals start = totals(m.system());
+
+  const Bounce b = stepToBounce(m);
+  REQUIRE(b.found);
+  const double u1 = b.before[0].X, u2 = b.before[1].X;
+  const double m1 = 1., m2 = 3.;
+  const double v1 = ((m1 - m2) * u1 + 2. * m2 * u2) / (m1 + m2);
+  const double v2 = ((m2 - m1) * u2 + 2. * m1 * u1) / (m1 + m2);
+  MESSAGE("before " << u1 << ", " << u2 << "; after " << b.after[0].X << ", " << b.after[1].X << " (formulas "
+                    << v1 << ", " << v2 << ")");
+  CHECK(b.after[0].X == doctest::Approx(v1).epsilon(1e-12));
+  CHECK(b.after[1].X == doctest::Approx(v2).epsilon(1e-12));
+  const MotionTotals end = totals(m.system());
+  CHECK((end.momentum - start.momentum).Length() < 1e-12);
+  CHECK(std::abs(end.energy() - start.energy()) < 1e-12);
+}
+
+TEST_CASE("motion: a glancing bounce keeps the tangential velocity and the angular momentum") {
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(0, Vec3(-4, 1, 0), Vec3(1, 0, 0)));  // passes at distance 1 from the other
+  s.charges.push_back(body(0, Vec3(4, 0, 0), Vec3()));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const MotionTotals start = totals(m.system());
+
+  const Bounce b = stepToBounce(m);
+  REQUIRE(b.found);
+  const Vec3 n = b.normal;
+  // Every velocity changed only along the line of centres...
+  for (int i = 0; i < 2; ++i) CHECK(cross(b.after[i] - b.before[i], n).Length() < 1e-10);
+  // ...so the tangential part of the relative velocity is untouched.
+  const Vec3 relBefore = b.before[0] - b.before[1];
+  const Vec3 relAfter = b.after[0] - b.after[1];
+  CHECK(((relAfter - n * (relAfter * n)) - (relBefore - n * (relBefore * n))).Length() < 1e-10);
+  // The impulse is central, so the angular momentum about the origin is kept.
+  const MotionTotals end = totals(m.system());
+  CHECK((end.angularMomentum - start.angularMomentum).Length() < 1e-8);
+  CHECK((end.momentum - start.momentum).Length() < 1e-12);
+  CHECK(std::abs(end.energy() - start.energy()) < 1e-12);
+  CHECK(distance(m.system(), 0, 1) >= 2. - 1e-8);
+}
+
+TEST_CASE("motion: an attracting pair bounces at contact and keeps its energy") {
+  // Two opposite unit charges released at rest 4 apart: potential -1/4. They fall together, meet at
+  // distance 2 (potential -1/2, so 1/4 of energy of motion), bounce and return to rest 4 apart.
+  ChargeSystem s;
+  s.radius = 1;
+  s.charges.push_back(body(+1, Vec3(-2, 0, 0), Vec3()));
+  s.charges.push_back(body(-1, Vec3(2, 0, 0), Vec3()));
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const double energy0 = totals(m.system()).energy();
+  CHECK(energy0 == doctest::Approx(-0.25));
+
+  double worstEnergy = 0, closest = 1e9;
+  int bounces = 0;
+  bool approaching = true;
+  while (bounces < 3 && m.steps() < 200000) {
+    REQUIRE(m.step());
+    closest = std::min(closest, distance(m.system(), 0, 1));
+    worstEnergy = std::max(worstEnergy, std::abs(totals(m.system()).energy() - energy0));
+    // The centres stay in x order, so v0.X > v1.X means the pair is closing in.
+    const bool nowApproaching = (m.system().charges[0].velocity - m.system().charges[1].velocity).X > 0;
+    if (approaching && !nowApproaching) ++bounces;
+    approaching = nowApproaching;
+  }
+  MESSAGE("attracting pair: " << bounces << " bounces in " << m.time() << " time units (" << m.steps()
+                              << " steps), closest centres " << closest << ", energy error " << worstEnergy);
+  CHECK(bounces == 3);
+  CHECK(closest >= 2. - 1e-8);  // the balls never rest below contact
+  CHECK(worstEnergy < 1e-8);
+  CHECK(m.steps() < 200000);    // and the contact resolution does not hang
+}
+
+TEST_CASE("motion: PassThrough keeps the old overlap behaviour, Bounce does not") {
+  const double duration = 10.;
+  const auto run = [&](ContactRule rule) {
+    ChargeSystem s;
+    s.radius = 1;
+    s.charges.push_back(body(+1, Vec3(-2, 0, 0), Vec3()));
+    s.charges.push_back(body(-1, Vec3(2, 0, 0), Vec3()));
+    MotionSettings set;
+    set.tolerance = 1e-10;
+    set.maxStep = 0.02;
+    set.contact = rule;
+    Motion m(s, set);
+    double closest = 1e9;
+    bool ok = true;
+    while (ok && m.time() < duration) {
+      ok = m.step();
+      if (ok) closest = std::min(closest, distance(m.system(), 0, 1));
+    }
+    return std::array<double, 3>{ok ? 1. : 0., closest, m.system().charges[0].position.X};
+  };
+  const std::array<double, 3> through = run(ContactRule::PassThrough);
+  const std::array<double, 3> bounce = run(ContactRule::Bounce);
+  MESSAGE("PassThrough: closest " << through[1] << ", x0 " << through[2] << "; Bounce: closest " << bounce[1]
+                                  << ", x0 " << bounce[2]);
+  CHECK(through[0] == 1.);
+  CHECK(bounce[0] == 1.);
+  CHECK(through[1] < 0.5);            // they fall through each other and overlap deeply
+  CHECK(bounce[1] >= 2. - 1e-8);      // hard balls never come closer than contact
+  CHECK(std::abs(through[2] - bounce[2]) > 1e-3);  // the two rules follow different paths
+}
+
+TEST_CASE("motion: a three-ball cascade resolves and keeps momentum and energy") {
+  // A hits B while B and C already touch. All three are neutral, so the cascade is exact: A stops, B
+  // passes the blow on to C, and the energy of motion (1/2) and momentum (1) travel with C.
+  ChargeSystem s;
+  s.radius = 0.5;
+  s.charges.push_back(body(0, Vec3(-2, 0, 0), Vec3(1, 0, 0)));
+  s.charges.push_back(body(0, Vec3(0, 0, 0), Vec3()));
+  s.charges.push_back(body(0, Vec3(1, 0, 0), Vec3()));  // touches the middle ball: centres 1 apart, 2R = 1
+  MotionSettings set;
+  set.tolerance = 1e-10;
+  set.maxStep = 0.02;
+  Motion m(s, set);
+  const MotionTotals start = totals(m.system());
+  CHECK(start.momentum.X == 1.);
+  CHECK(start.energy() == doctest::Approx(0.5));
+
+  double closest = 1e9, worstEnergy = 0;
+  while (m.time() < 8.) {
+    REQUIRE(m.step());
+    for (std::size_t a = 0; a < 3; ++a)
+      for (std::size_t b = a + 1; b < 3; ++b) closest = std::min(closest, distance(m.system(), a, b));
+    worstEnergy = std::max(worstEnergy, std::abs(totals(m.system()).energy() - start.energy()));
+  }
+  const MotionTotals end = totals(m.system());
+  MESSAGE("cascade: " << m.steps() << " steps, closest centres " << closest << ", energy error " << worstEnergy
+                      << ", velocities " << m.system().charges[0].velocity.X << ", " << m.system().charges[1].velocity.X
+                      << ", " << m.system().charges[2].velocity.X);
+  CHECK(m.steps() < 200000);
+  CHECK((end.momentum - start.momentum).Length() < 1e-12);
+  CHECK(worstEnergy < 1e-12);
+  CHECK(closest >= 2. * s.radius - 1e-8);
+  CHECK(m.system().charges[2].velocity.X == doctest::Approx(1.).epsilon(1e-12));
+  CHECK(m.system().charges[0].velocity.X == doctest::Approx(0.).epsilon(1e-12));
+  CHECK(m.system().charges[1].velocity.X == doctest::Approx(0.).epsilon(1e-12));
+}
+
 TEST_CASE("motion: two opposite balls released at rest fall through each other and come back") {
   // Radius 1, centres 4 apart. Between touching (2) and coinciding (0) the overlap force applies; at 0 the
-  // pair energy is -6/5, so all of -1/4 - (-6/5) = 0.95 is energy of motion there.
+  // pair energy is -6/5, so all of -1/4 - (-6/5) = 0.95 is energy of motion there. PassThrough keeps that
+  // older behaviour (EMF-10) for comparison; under the default Bounce rule the balls meet at distance 2.
   ChargeSystem s;
   s.radius = 1;
   s.charges.push_back(body(+1, Vec3(-2, 0, 0), Vec3()));
@@ -195,6 +422,7 @@ TEST_CASE("motion: two opposite balls released at rest fall through each other a
   MotionSettings set;
   set.tolerance = 1e-10;
   set.maxStep = 0.005;
+  set.contact = ContactRule::PassThrough;
   Motion m(s, set);
 
   double mostKinetic = 0;
@@ -296,6 +524,7 @@ TEST_CASE("motion: moving charges are never points: without a radius they are ba
   REQUIRE(s.radius == 0.);
   MotionSettings set;
   set.tolerance = 1e-10;
+  set.contact = ContactRule::PassThrough;  // as balls they pass through each other (the older behaviour)
   Motion m(s, set);
   CHECK(m.system().radius == kMinMotionRadius);
   CHECK(kMinMotionRadius == 1.);
@@ -332,11 +561,14 @@ TEST_CASE("motion: moving charges are never points: without a radius they are ba
 
 TEST_CASE("motion: an extremely small radius is reported, not computed wrongly") {
   // Radius 1e-9: the force where the balls coincide is finite but far beyond what any step can follow.
+  // PassThrough is the case that reaches coincidence; under Bounce the balls would meet at 2e-9 instead.
   ChargeSystem s;
   s.radius = 1e-9;
   s.charges.push_back(body(+1, Vec3(-1, 0, 0), Vec3()));
   s.charges.push_back(body(-1, Vec3(1, 0, 0), Vec3()));
-  Motion m(s);
+  MotionSettings set;
+  set.contact = ContactRule::PassThrough;
+  Motion m(s, set);
   const double energy = totals(m.system()).energy();
   CHECK(m.advance(100., 100000) == MotionStop::Unresolved);
   CHECK(m.unresolved());
